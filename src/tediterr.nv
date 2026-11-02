@@ -1,8 +1,6 @@
 // tediterr.nv — what this package refuses, and why each refusal is a
 // refusal rather than a repair.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE RULE THIS MODULE FOLLOWS.  An editor that repairs what it does
 // not understand writes a file the author did not write.  So a parse
 // that cannot account for a byte refuses, `set` on an absent path
@@ -17,6 +15,7 @@
 // reader would then try to fix.  `error_line` answers 0 for those, and
 // `render` leaves the colons out rather than printing zeros.
 
+use std.str
 use teditkey
 
 // What went wrong.
@@ -52,6 +51,41 @@ pub enum TeditError
     // `[a.b.d]` stays where it is.
     TeditWouldChangeShape(path: Str, from: Str, to: Str)
 
+// A one-line sentence for an error, without a position.
+//
+// The sentence names the rule rather than the parser's state, and it
+// carries the payload the variant was built with — the path, the
+// spelling that was refused, the kind that was wanted.
+// A kind name with the article it takes, so a refusal reads as a
+// sentence: "an integer", "a string", "a table".
+//
+// THE KIND NAMES STAY DATA.  `found` and `want` carry the bare name
+// under TOML's own vocabulary — a caller matching on the field wants
+// `"integer"` — so the article is added where the sentence is built
+// rather than by every caller that writes one.  A sentence that read
+// "x is a integer" was the alternative, and every refusal this package
+// writes is read by a person.
+//
+// Published because the shape refusal takes both of its sides from its
+// caller, and a caller building one out of `tedititem.kind_name` needs
+// the same article every other sentence has.
+pub fn with_article(name: Str) -> Str []
+    let c = str.byte_at_or(name, 0, -1)
+    if c == 'a' or c == 'e' or c == 'i' or c == 'o' or c == 'u'
+        return "an " + name
+    "a " + name
+
+fn error_message(e: TeditError) -> Str
+    match e
+        TeditParseFailed(_, _, why)    => why
+        TeditNoSuchPath(p)             => "no entry is named ${p}"
+        TeditPathExists(p)             => "${p} is already there"
+        TeditNotATable(p, f)           => "${p} is ${with_article(f)} and cannot hold entries"
+        TeditBadPath(p, why)           => "the path ${p} cannot be read: ${why}"
+        TeditBadValue(p, r, w)         => "${r} does not read as ${with_article(w)}, so ${p} was left alone"
+        TeditKeyCountMismatch(p, k, v) => "an inline table for ${p} has ${k} key(s) and ${v} value(s)"
+        TeditWouldChangeShape(p, f, t) => "writing ${p} as ${t} instead of ${f} would change the file"
+
 // `TeditError` is an `Error`, which is what lets `Result<T, TeditError>`
 // exist at all (SPEC § 3.4) and what makes `!` propagate one out of a
 // caller with an error type of its own.
@@ -64,7 +98,7 @@ impl Error for TeditError
     // separate so a caller renders `file:line:col: message` in
     // whatever shape its own diagnostics have.
     fn message(self) -> Str
-        todo("toml-edit-nv.TeditError.message")
+        error_message(self)
 
 // The 1-based line the error refers to, or 0 for the seven reasons
 // that have no position.
@@ -76,18 +110,42 @@ impl Error for TeditError
 //     println("${tediterr.error_line(TeditNoSuchPath("a.b"))}")
 // ```
 pub fn error_line(e: TeditError) -> Int []
-    todo("toml-edit-nv.tediterr.error_line")
+    match e
+        TeditParseFailed(line, _, _)   => line
+        TeditNoSuchPath(_)             => 0
+        TeditPathExists(_)             => 0
+        TeditNotATable(_, _)           => 0
+        TeditBadPath(_, _)             => 0
+        TeditBadValue(_, _, _)         => 0
+        TeditKeyCountMismatch(_, _, _) => 0
+        TeditWouldChangeShape(_, _, _) => 0
 
 // The 1-based byte column within that line, or 0.
 pub fn error_col(e: TeditError) -> Int []
-    todo("toml-edit-nv.tediterr.error_col")
+    match e
+        TeditParseFailed(_, col, _)    => col
+        TeditNoSuchPath(_)             => 0
+        TeditPathExists(_)             => 0
+        TeditNotATable(_, _)           => 0
+        TeditBadPath(_, _)             => 0
+        TeditBadValue(_, _, _)         => 0
+        TeditKeyCountMismatch(_, _, _) => 0
+        TeditWouldChangeShape(_, _, _) => 0
 
 // The path the error is about, or the empty string for a parse fault.
 //
 // Published so a tool can group its refusals by entry without matching
 // eight variants.
 pub fn error_path(e: TeditError) -> Str []
-    todo("toml-edit-nv.tediterr.error_path")
+    match e
+        TeditParseFailed(_, _, _)      => ""
+        TeditNoSuchPath(p)             => p
+        TeditPathExists(p)             => p
+        TeditNotATable(p, _)           => p
+        TeditBadPath(p, _)             => p
+        TeditBadValue(p, _, _)         => p
+        TeditKeyCountMismatch(p, _, _) => p
+        TeditWouldChangeShape(p, _, _) => p
 
 // Whether the error is about the document's text rather than about an
 // edit.
@@ -96,7 +154,9 @@ pub fn error_path(e: TeditError) -> Str []
 // and nothing can be done to it, and everything else means the call
 // asked for something the file does not have.
 pub fn is_parse_error(e: TeditError) -> Bool []
-    todo("toml-edit-nv.tediterr.is_parse_error")
+    match e
+        TeditParseFailed(_, _, _) => true
+        _                         => false
 
 // `file:line:col: message`, the form an editor's error list parses.
 //
@@ -112,13 +172,16 @@ pub fn is_parse_error(e: TeditError) -> Bool []
 //     println(tediterr.render(TeditNoSuchPath("a.b"), "novo.toml"))
 // ```
 pub fn render(e: TeditError, file: Str) -> Str []
-    todo("toml-edit-nv.tediterr.render")
+    let line = error_line(e)
+    if line == 0
+        return file + ": " + error_message(e)
+    "${file}:${line}:${error_col(e)}: ${error_message(e)}"
 
 // A `TeditBadPath` built from a key error, with the path text it was
 // found in.
 //
 // The one crossing between the two error types, in one place, so that
-// `teditkey`'s offsets do not have to be re-derived at every call site
+// teditkey's offsets do not have to be re-derived at every call site
 // that propagates one.
 pub fn from_key_error(path: Str, e: teditkey.TeditKeyError) -> TeditError []
-    todo("toml-edit-nv.tediterr.from_key_error")
+    TeditBadPath(path: path, why: teditkey.key_error_message(e))

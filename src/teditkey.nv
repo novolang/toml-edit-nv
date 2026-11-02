@@ -1,8 +1,6 @@
 // teditkey.nv — keys, paths, and the three ways TOML lets you spell
 // one.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A KEY IS NOT A STRING, and treating it as one is the defect this
 // module exists to make impossible.  TOML admits three spellings —
 // bare (`name`), basic (`"name"`) and literal (`'name'`) — and they
@@ -27,6 +25,175 @@
 // both spellings exist, the string one is the convenience, and the one
 // place they disagree is documented on `path_segments` rather than
 // discovered.
+
+// ── The scanner ──────────────────────────────────────────────────────
+
+// One segment of a path starting at `at`, and the offset just past it.
+fn path_segment(path: Str, at: Int) -> Result<(TeditKey, Int), TeditKeyError>
+    let b = str.byte_at_or(path, at, -1)
+    if b == '"'
+        return quoted_segment(path, at, '"')
+    if b == '\''
+        return quoted_segment(path, at, '\'')
+    bare_segment(path, at)
+
+// A bare segment from `at` up to the next dot or the end.
+fn bare_segment(path: Str, at: Int) -> Result<(TeditKey, Int), TeditKeyError>
+    var i = at
+    while i < str.len(path) and str.byte_at_or(path, i, -1) != '.'
+        let b = str.byte_at_or(path, i, -1)
+        if not bare_byte_ok(b)
+            return Err(TeditBadBareByte(at: i, byte: b))
+        i = i + 1
+    if i == at
+        return Err(TeditEmptySegment(at: at))
+    Ok((key(str.slice(path, at, i), TeditBareKey), i))
+
+// A quoted segment from `at`, with `q` the quote that opened it.
+fn quoted_segment(path: Str, at: Int, q: Int) -> Result<(TeditKey, Int), TeditKeyError>
+    var parts: [Str] = []
+    var run = at + 1
+    var i = at + 1
+    while i < str.len(path)
+        let b = str.byte_at_or(path, i, -1)
+        if b == q
+            list.push(parts, str.slice(path, run, i))
+            let after = i + 1
+            if after < str.len(path) and str.byte_at_or(path, after, -1) != '.'
+                return Err(TeditTrailingText(at: after))
+            // Both arms RETURN: the value of an `if` used as a statement is
+            // discarded in novo (SPEC § 5.2), so a bare tail expression here
+            // would be evaluated and thrown away, and the scan would run on
+            // to the end of the path and report an unclosed quote.
+            if q == '"'
+                return Ok((TeditKey { name: str.join(parts, ""), style: TeditBasicKey }, after))
+            return Ok((TeditKey { name: str.join(parts, ""), style: TeditLiteralKey }, after))
+        if b == '\\' and q == '"'
+            let pr = key_escape(path, i)!
+            list.push(parts, str.slice(path, run, i))
+            list.push(parts, pr.0)
+            i = pr.1
+            run = i
+        else
+            i = i + 1
+    Err(TeditUnclosedQuote(at: at))
+
+// The bytes a backslash at `at` stands for, and the offset past them.
+fn key_escape(path: Str, at: Int) -> Result<(Str, Int), TeditKeyError>
+    let c = str.byte_at_or(path, at + 1, -1)
+    if c == 'n'
+        return Ok(("\n", at + 2))
+    if c == 't'
+        return Ok(("\t", at + 2))
+    if c == 'r'
+        return Ok(("\r", at + 2))
+    if c == 'b'
+        return Ok(("\b", at + 2))
+    if c == 'f'
+        return Ok(("\f", at + 2))
+    if c == '"' or c == '\\'
+        return Ok((str.from_byte(c), at + 2))
+    if c == 'u'
+        return hex_escape(path, at, 4)
+    if c == 'U'
+        return hex_escape(path, at, 8)
+    Err(TeditBadKeyEscape(at: at, seq: str.slice(path, at, at + 2)))
+
+// A `\uXXXX` or `\UXXXXXXXX` escape whose backslash is at `at`, with
+// `digits` hex digits to read after the letter.
+fn hex_escape(path: Str, at: Int, digits: Int) -> Result<(Str, Int), TeditKeyError>
+    var value = 0
+    var i = at + 2
+    for _ in 0..digits
+        let b = str.byte_at_or(path, i, -1)
+        let d = hex_digit(b)
+        if d < 0
+            return Err(TeditBadKeyEscape(at: at, seq: str.slice(path, at, at + 2)))
+        value = value * 16 + d
+        i = i + 1
+    Ok((str.from_char(value), i))
+
+// The value of one hex digit, or -1.
+fn hex_digit(b: Int) -> Int
+    if b >= '0' and b <= '9'
+        return b - '0'
+    if b >= 'a' and b <= 'f'
+        return b - 'a' + 10
+    if b >= 'A' and b <= 'F'
+        return b - 'A' + 10
+    -1
+
+// A name escaped for the inside of a basic key's quotes.
+fn escape_basic(name: Str) -> Str
+    var parts: [Str] = []
+    var run = 0
+    for i in 0..str.len(name)
+        let e = basic_escape_of(str.byte_at_or(name, i, -1))
+        if e != ""
+            list.push(parts, str.slice(name, run, i))
+            list.push(parts, e)
+            run = i + 1
+    list.push(parts, str.slice(name, run, str.len(name)))
+    str.join(parts, "")
+
+// The escape a byte needs inside a basic key, or `""` for none.
+fn basic_escape_of(b: Int) -> Str
+    if b == '"'
+        return "\\\""
+    if b == '\\'
+        return "\\\\"
+    if b == '\n'
+        return "\\n"
+    if b == '\r'
+        return "\\r"
+    if b == '\t'
+        return "\\t"
+    if b == 8
+        return "\\b"
+    if b == 12
+        return "\\f"
+    if b < ' '
+        return "\\u${pad4(b)}"
+    ""
+
+// A byte below 0x20 as four hex digits.
+fn pad4(n: Int) -> Str
+    let hex = "0123456789abcdef"
+    let a = (n >> 12) & 15
+    let b = (n >> 8) & 15
+    let c = (n >> 4) & 15
+    let d = n & 15
+    "${str.slice(hex, a, a + 1)}${str.slice(hex, b, b + 1)}${str.slice(hex, c, c + 1)}${str.slice(hex, d, d + 1)}"
+
+// Whether `xs` begins with every name of `ys`, in order.
+fn names_start_with(xs: [TeditKey], ys: [TeditKey]) -> Bool
+    if list.len(ys) > list.len(xs)
+        return false
+    for i in 0..list.len(ys)
+        if not key_eq(xs[i], ys[i])
+            return false
+    true
+
+// `path` cut at its last top-level dot, for a path `path_segments`
+// refused.  The fallback is a byte scan, which is why it is only where
+// the segments are not available.
+fn last_dot_path(path: Str) -> Str
+    var cut = -1
+    var quote = 0
+    for i in 0..str.len(path)
+        let b = str.byte_at_or(path, i, -1)
+        match b
+            _ if quote != 0 =>
+                if b == quote
+                    quote = 0
+            34 | 39         =>
+                quote = b
+            46              =>
+                cut = i
+            _               => ()
+    if cut < 0
+        return ""
+    str.slice(path, 0, cut)
 
 // How a key was written.
 //
@@ -80,7 +247,7 @@ impl Error for TeditKeyError
     // state.  The offset is in the value and is deliberately not in the
     // sentence, because a caller renders it against its own input.
     fn message(self) -> Str
-        todo("toml-edit-nv.TeditKeyError.message")
+        key_error_message(self)
 
 // A key with a name and the style it should be written in.
 //
@@ -92,15 +259,21 @@ impl Error for TeditKeyError
 //     println(k.name)
 // ```
 pub fn key(name: Str, style: TeditKeyStyle) -> TeditKey []
-    todo("toml-edit-nv.teditkey.key")
+    TeditKey { name: name, style: style }
 
 // A key in the narrowest style that can hold its name.
 //
-// Bare when the name is bare-able, literal when it is not but contains
-// no single quote, and basic otherwise.  What a policy uses when the
-// caller did not choose and the document gave no habit to copy.
+// Bare when the name is bare-able, literal when it is not but holds a
+// backslash and no single quote — a Windows path, a regular expression,
+// whose basic spelling is unreadable — and basic otherwise.  What a
+// policy uses when the caller did not choose and the document gave no
+// habit to copy.
 pub fn key_auto(name: Str) -> TeditKey []
-    todo("toml-edit-nv.teditkey.key_auto")
+    if bare_ok(name)
+        return TeditKey { name: name, style: TeditBareKey }
+    if str.contains(name, "\\") and not str.contains(name, "'")
+        return TeditKey { name: name, style: TeditLiteralKey }
+    TeditKey { name: name, style: TeditBasicKey }
 
 // The empty key.
 //
@@ -108,11 +281,11 @@ pub fn key_auto(name: Str) -> TeditKey []
 // `is_empty` is the check; nothing else in the package treats it
 // specially.
 pub fn empty_key() -> TeditKey []
-    todo("toml-edit-nv.teditkey.empty_key")
+    TeditKey { name: "", style: TeditBareKey }
 
 // Whether a key is the empty one.
 pub fn is_empty(k: TeditKey) -> Bool []
-    todo("toml-edit-nv.teditkey.is_empty")
+    k.name == ""
 
 // Whether two keys name the same thing.
 //
@@ -120,7 +293,7 @@ pub fn is_empty(k: TeditKey) -> Bool []
 // one key — which is what the specification says and what a tool
 // checking whether a dependency is already present has to ask.
 pub fn key_eq(a: TeditKey, b: TeditKey) -> Bool []
-    todo("toml-edit-nv.teditkey.key_eq")
+    a.name == b.name
 
 // A key as it would be written, quotes and escapes included.
 //
@@ -131,7 +304,10 @@ pub fn key_eq(a: TeditKey, b: TeditKey) -> Bool []
 //     println(teditkey.render(teditkey.key_auto("README.md")))
 // ```
 pub fn render(k: TeditKey) -> Str []
-    todo("toml-edit-nv.teditkey.render")
+    match k.style
+        TeditBareKey    => k.name
+        TeditLiteralKey => "'" + k.name + "'"
+        TeditBasicKey   => "\"" + escape_basic(k.name) + "\""
 
 // Whether a name can be written as a bare key: ASCII letters, digits,
 // `_` and `-`, and at least one byte.
@@ -141,11 +317,22 @@ pub fn render(k: TeditKey) -> Str []
 // classes, so a key with an accent in it is quoted by every conforming
 // writer.
 pub fn bare_ok(name: Str) -> Bool []
-    todo("toml-edit-nv.teditkey.bare_ok")
+    if str.len(name) == 0
+        return false
+    for i in 0..str.len(name)
+        if not bare_byte_ok(str.byte_at_or(name, i, -1))
+            return false
+    true
 
 // Whether a byte may appear in a bare key.
 pub fn bare_byte_ok(byte: Int) -> Bool []
-    todo("toml-edit-nv.teditkey.bare_byte_ok")
+    if byte >= 'a' and byte <= 'z'
+        return true
+    if byte >= 'A' and byte <= 'Z'
+        return true
+    if byte >= '0' and byte <= '9'
+        return true
+    byte == '_' or byte == '-'
 
 // ── Paths ────────────────────────────────────────────────────────────
 
@@ -168,7 +355,26 @@ pub fn bare_byte_ok(byte: Int) -> Bool []
 //         Err(_) => println("not a path")
 // ```
 pub fn path_segments(path: Str) -> Result<[TeditKey], TeditKeyError> []
-    todo("toml-edit-nv.teditkey.path_segments")
+    var out: [TeditKey] = []
+    let n = str.len(path)
+    if n == 0
+        return Err(TeditEmptySegment(at: 0))
+    var i = 0
+    loop
+        if i >= n
+            // cov: skip — unreachable: the walk re-enters only while i < n, and an empty path is refused before the loop
+            return Err(TeditEmptySegment(at: i))
+        let pr = path_segment(path, i)!
+        list.push(out, pr.0)
+        i = pr.1
+        if i >= n
+            return Ok(out)
+        if str.byte_at_or(path, i, -1) != '.'
+            // cov: skip — unreachable: a segment reader refuses a stray byte itself before the walk sees one
+            return Err(TeditTrailingText(at: i))
+        i = i + 1
+        if i >= n
+            return Err(TeditEmptySegment(at: i))
 
 // Join keys into a dotted path, quoting the segments that need it.
 //
@@ -176,7 +382,7 @@ pub fn path_segments(path: Str) -> Result<[TeditKey], TeditKeyError> []
 // which is the property that makes a path safe to carry through a
 // caller as a string.
 pub fn path_of(keys: [TeditKey]) -> Str []
-    todo("toml-edit-nv.teditkey.path_of")
+    keys |> list.map(k => render(k)) |> str.join(".")
 
 // Join names into a dotted path, choosing each segment's style with
 // `key_auto`.
@@ -184,18 +390,32 @@ pub fn path_of(keys: [TeditKey]) -> Str []
 // The call a caller writes when it has names rather than keys — which
 // is every caller that built a path out of its own data.
 pub fn path_of_names(names: [Str]) -> Str []
-    todo("toml-edit-nv.teditkey.path_of_names")
+    names |> list.map(n => render(key_auto(n))) |> str.join(".")
 
 // The path with its last segment removed, or the empty string when it
 // had one segment.
 //
 // What `insert` uses to find the table a new entry belongs in.
 pub fn parent_path(path: Str) -> Str []
-    todo("toml-edit-nv.teditkey.parent_path")
+    match path_segments(path)
+        Ok(ks) =>
+            if list.len(ks) <= 1
+                return ""
+            path_of(list.slice(ks, 0, list.len(ks) - 1))
+        Err(_) =>
+            match str.index(path, ".")
+                None    => ""
+                Some(_) => last_dot_path(path)
 
 // The last segment of a path, or the empty key when the path is empty.
 pub fn last_key(path: Str) -> TeditKey []
-    todo("toml-edit-nv.teditkey.last_key")
+    match path_segments(path)
+        Ok(ks) =>
+            if list.len(ks) == 0
+                // cov: skip — unreachable: path_segments never answers an empty list
+                return empty_key()
+            ks[list.len(ks) - 1]
+        Err(_) => key_auto(path)
 
 // Whether `prefix` names an ancestor of `path`, or the same entry.
 //
@@ -203,19 +423,45 @@ pub fn last_key(path: Str) -> TeditKey []
 // `depend` is a string prefix of `dependencies` and an ancestor of
 // nothing.
 pub fn path_starts_with(path: Str, prefix: Str) -> Bool []
-    todo("toml-edit-nv.teditkey.path_starts_with")
+    if prefix == ""
+        return true
+    let ps = path_segments(path)
+    let pr = path_segments(prefix)
+    match ps
+        Err(_) =>
+            return path == prefix
+        Ok(xs) =>
+            match pr
+                Err(_) =>
+                    return path == prefix
+                Ok(ys) =>
+                    return names_start_with(xs, ys)
 
 // How deep a path is, in segments.
 pub fn path_depth(path: Str) -> Int []
-    todo("toml-edit-nv.teditkey.path_depth")
+    if path == ""
+        return 0
+    match path_segments(path)
+        Ok(ks) => list.len(ks)
+        Err(_) => str.count(path, ".") + 1
 
 // A one-line message for a key error, without a position prefix.
 //
 // The position is in the value; a caller renders it in its own
 // file:line:col shape, which is why this does not.
 pub fn key_error_message(e: TeditKeyError) -> Str []
-    todo("toml-edit-nv.teditkey.key_error_message")
+    match e
+        TeditEmptySegment(_)    => "the path has an empty segment"
+        TeditUnclosedQuote(_)   => "a quoted key is never closed"
+        TeditBadKeyEscape(_, s) => "${s} is not an escape a key may carry"
+        TeditBadBareByte(_, b)  => "byte ${b} may not appear in a bare key"
+        TeditTrailingText(_)    => "there is text after a quoted key"
 
 // Where in the path text a key error was found.
 pub fn key_error_at(e: TeditKeyError) -> Int []
-    todo("toml-edit-nv.teditkey.key_error_at")
+    match e
+        TeditEmptySegment(a)    => a
+        TeditUnclosedQuote(a)   => a
+        TeditBadKeyEscape(a, _) => a
+        TeditBadBareByte(a, _)  => a
+        TeditTrailingText(a)    => a

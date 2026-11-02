@@ -1,9 +1,6 @@
 // tedititem_tests.nv — the load-bearing type, and the policy that only
 // ever governs new bytes.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: toml-edit-nv.<module>.<fn>`.
-//
 // THE ASSERTION THIS SUITE EXISTS FOR: `origin_of` separates the bytes
 // that were already in the file from the bytes this package wrote. It
 // is the one question the whole design is arranged to be able to
@@ -15,13 +12,19 @@ use teditdoc
 use tedititem
 use teditfmt
 
+// The document `text` parses to.  A fixture that does not parse is a defect in
+// the test, so it stops the run with the fixture named.
+fn parsed(text: Str) -> teditdoc.TeditDoc
+    let Ok(d) = teditdoc.parse(text) else core.panic.panic("the fixture does not parse")
+    d
+
 fn src() -> Str
     let lines = ["# top", "port = 8080", "name = 'literal'", "hex  = 0x2A", ""]
     list.join(lines, "\n")
 
 @test
 fn test_a_parsed_document_is_original_everywhere() [io]
-    let d = teditdoc.parse(src())!
+    let d = parsed(src())
 
     test.case("a span into the original reports where it came from")
     test.assert(tedititem.origin_of(TeditSpan(start: 0, end: 5)) == TeditOriginal)
@@ -51,7 +54,7 @@ fn test_a_raw_stands_for_bytes_of_the_document_it_came_from() [io]
 
 @test
 fn test_a_scalar_keeps_its_repr_beside_its_meaning() [io]
-    let d = teditdoc.parse(src())!
+    let d = parsed(src())
 
     test.case("three spellings of forty-two would be one integer and three files")
     match teditdoc.get(d, "hex")
@@ -79,7 +82,7 @@ fn test_a_scalar_keeps_its_repr_beside_its_meaning() [io]
 
 @test
 fn test_decor_holds_the_comments_and_the_newline_rule_is_stated() [io]
-    let d = teditdoc.parse(src())!
+    let d = parsed(src())
 
     test.case("the comment above the first key is in that key's prefix")
     match teditdoc.get(d, "port")
@@ -94,6 +97,209 @@ fn test_decor_holds_the_comments_and_the_newline_rule_is_stated() [io]
     let e = tedititem.empty_decor()
     test.assert(tedititem.raw_empty(e.prefix, ""))
     test.assert(tedititem.raw_empty(e.suffix, ""))
+
+@test
+fn test_every_integer_spelling_toml_has_reads_back_and_the_bad_ones_do_not() [io]
+    test.case("the four bases, and a sign in front of any of them")
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditInt, "+42")))
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditInt, "0o52")))
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditInt, "0b101010")))
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditInt, "-0x2A")))
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditInt, "1_000_000")))
+
+    test.case("an underscore is a separator only between two digits")
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditInt, "4__2")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditInt, "42_")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditInt, "_42")))
+
+    test.case("a base prefix with nothing after it, and an empty spelling, are both nothing")
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditInt, "0x")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditInt, "")))
+
+    test.case("a letter that is not a digit in the base it is written in")
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditInt, "0b12")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditInt, "12z")))
+
+    test.case("and the four bases read as one number through a parsed document")
+    let d = parsed("a = 0x2A\nb = 0o52\nc = 0b101010\nd = 4_2\ne = -7\n")
+    test.assert(teditdoc.int_at(d, "a") == Some(42))
+    test.assert(teditdoc.int_at(d, "b") == Some(42))
+    test.assert(teditdoc.int_at(d, "c") == Some(42))
+    test.assert(teditdoc.int_at(d, "d") == Some(42))
+    test.assert(teditdoc.int_at(d, "e") == Some(0 - 7))
+
+@test
+fn test_every_float_spelling_toml_has_including_the_three_that_are_not_decimals() [io]
+    test.case("inf and nan are floats in TOML and are not decimal")
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditFloat, "inf")))
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditFloat, "-inf")))
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditFloat, "+nan")))
+
+    test.case("an exponent and a fraction are floats; a bare integer is not one")
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditFloat, "1.0e3")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditFloat, "1")))
+
+    test.case("and an underscore that is not between two digits is not a separator")
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditFloat, "1_0.5")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditFloat, "_1.5")))
+
+    test.case("a float constructor writes the shortest decimal that reads back as itself")
+    test.assert(tedititem.float_value(1.0).repr == "1.0")
+    test.assert(tedititem.float_value(0.5).repr == "0.5")
+    test.assert(tedititem.float_value(1.0e3).repr == "1000.0")
+
+    test.case("and the three that have no decimal spelling are spelled TOML's way")
+    let zero = 0.0
+    test.assert(tedititem.float_value(zero / zero).repr == "nan")
+    test.assert(tedititem.float_value(1.0 / zero).repr == "inf")
+    test.assert(tedititem.float_value(-1.0 / zero).repr == "-inf")
+
+    test.case("reading one back gives the same answers, and the wrong kind gives None")
+    let d = parsed("a = inf\nb = -inf\nc = nan\nd = 0.5\ne = 1\n")
+    test.assert(teditdoc.get(d, "a") != None)
+    match teditdoc.get(d, "a")
+        None     => test.assert(false)
+        Some(it) => test.assert(tedititem.float_of(it, d.original) != None)
+    match teditdoc.get(d, "d")
+        None     => test.assert(false)
+        Some(it) => test.assert(tedititem.float_of(it, d.original) == Some(0.5))
+    match teditdoc.get(d, "e")
+        None     => test.assert(false)
+        Some(it) => test.assert(tedititem.float_of(it, d.original) == None)
+
+@test
+fn test_a_string_decodes_by_its_escapes_and_renders_by_its_bytes() [io]
+    test.case("the escapes TOML has, one of each kind")
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditStr, "\"a\\tb\"")))
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditStr, "\"a\\nb\"")))
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditStr, "\"a\\rb\\bc\\fd\"")))
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditStr, "\"a\\\"b\"")))
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditStr, "\"a\\\\b\"")))
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditStr, "\"\\u0041\\U0001F600\"")))
+
+    test.case("an escape TOML does not have is refused rather than passed through")
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditStr, "\"a\\qb\"")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditStr, "\"\\u00G1\"")))
+
+    test.case("a backslash at the end of a line swallows the whitespace after it")
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditStr, "\"\"\"\na\\\n   b\"\"\"")))
+
+    test.case("the four spellings of a string, and the ones that are not strings")
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditStr, "'C:\\tmp'")))
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditStr, "\"\"\"\nmulti\"\"\"")))
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditStr, "'''\nraw\\here'''")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditStr, "\"unterminated")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditStr, "'unterminated")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditStr, "\"\"\"unterminated")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditStr, "\"")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditStr, "x")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditStr, "42")))
+
+    test.case("and a parsed string answers decoded from str_of and verbatim from repr_of")
+    let d = parsed("p = \"C:\\\\tmp\"\nq = 'C:\\tmp'\nm = \"\"\"\nline\"\"\"\n")
+    test.assert(teditdoc.str_at(d, "p") == Some("C:\\tmp"))
+    test.assert(teditdoc.str_at(d, "q") == Some("C:\\tmp"))
+    match teditdoc.get(d, "p")
+        None     => test.assert(false)
+        Some(it) => test.assert(tedititem.repr_of(it, d.original) == "\"C:\\\\tmp\"")
+    test.assert(teditdoc.str_at(d, "m") == Some("line"))
+    test.assert(teditdoc.int_at(d, "p") == None)
+
+@test
+fn test_a_suffix_comment_and_a_span_that_leaves_its_source_are_both_handled() [io]
+    let d = parsed("port = 8080 # the port\nplain = 1\n")
+
+    test.case("a trailing comment reads back without its hash")
+    match teditdoc.get(d, "port")
+        None     => test.assert(false)
+        Some(it) =>
+            let dec = tedititem.decor_of(it)
+            test.assert(tedititem.suffix_comment(dec, d.original) == "the port")
+
+    test.case("and an item with no trailing comment says so rather than inventing one")
+    match teditdoc.get(d, "plain")
+        None     => test.assert(false)
+        Some(it) => test.assert(tedititem.suffix_comment(tedititem.decor_of(it), d.original) == "")
+
+    test.case("a span that runs off either end of its source is clamped, not a panic")
+    test.assert(tedititem.raw_text(TeditSpan(start: 0 - 3, end: 500), "ab") == "ab")
+    test.assert(tedititem.raw_text(TeditSpan(start: 5, end: 6), "ab") == "")
+    test.assert(tedititem.raw_text(TeditSpan(start: 1, end: 1), "ab") == "")
+    test.assert(tedititem.raw_len(TeditSpan(start: 0, end: 500), "ab") == 2)
+
+@test
+fn test_each_datetime_kind_is_recognised_by_its_shape() [io]
+    test.case("a local date has dashes and no colons")
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditLocalDate, "1979-05-27")))
+
+    test.case("a local time has colons and no dashes")
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditLocalTime, "07:32:00")))
+
+    test.case("a local date-time has both and no offset")
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditLocalDateTime, "1979-05-27T07:32:00")))
+
+    test.case("an offset date-time says which offset, by Z or by a signed hour")
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditOffsetDateTime, "1979-05-27T07:32:00Z")))
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditOffsetDateTime, "1979-05-27T07:32:00-07:00")))
+
+    test.case("a second T, a stray letter and a kind whose shape does not match are refused")
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditLocalDateTime, "1979-05-27T07:32:00T00")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditLocalDate, "1979-05-2x")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditLocalDate, "07:32:00")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditLocalTime, "1979-05-27")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditOffsetDateTime, "1979-05-27T07:32:00")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditLocalDateTime, "1979-05-27T07:32:00Z")))
+
+    test.case("a date-time is not decoded into a number by the scalar readers")
+    let d = parsed("when = 1979-05-27T07:32:00Z\n")
+    test.assert(teditdoc.get(d, "when") != None)
+    match teditdoc.get(d, "when")
+        None     => test.assert(false)
+        Some(it) =>
+            test.assert(tedititem.kind_of(it) == TeditOffsetDateTime)
+            test.assert(tedititem.int_of(it, d.original) == None)
+            test.assert(tedititem.str_of(it, d.original) == None)
+            test.assert(tedititem.bool_of(it, d.original) == None)
+
+@test
+fn test_every_kind_names_itself_by_the_specifications_own_word() [io]
+    test.assert(tedititem.kind_name(TeditStr) == "string")
+    test.assert(tedititem.kind_name(TeditInt) == "integer")
+    test.assert(tedititem.kind_name(TeditFloat) == "float")
+    test.assert(tedititem.kind_name(TeditBool) == "boolean")
+    test.assert(tedititem.kind_name(TeditOffsetDateTime) == "offset date-time")
+    test.assert(tedititem.kind_name(TeditLocalDateTime) == "local date-time")
+    test.assert(tedititem.kind_name(TeditLocalDate) == "local date")
+    test.assert(tedititem.kind_name(TeditLocalTime) == "local time")
+    test.assert(tedititem.kind_name(TeditArray) == "array")
+    test.assert(tedititem.kind_name(TeditInlineTableValue) == "table")
+
+@test
+fn test_a_composite_is_checked_member_by_member_before_it_is_written() [io]
+    test.case("an array whose members are all well spelled is accepted")
+    test.assert(tedititem.new_value_ok(
+        tedititem.array_value([tedititem.int_value(1), tedititem.bool_value(true)])))
+
+    test.case("and one bad member makes the whole thing unwritable")
+    test.assert(not tedititem.new_value_ok(
+        tedititem.array_value([tedititem.int_value(1),
+                               tedititem.raw_value(TeditInt, "nope")])))
+
+    test.case("an inline table pairs its keys with its values and counts both")
+    test.assert(tedititem.new_value_ok(
+        tedititem.inline_table_value(["a"], [tedititem.int_value(1)])))
+    let short = tedititem.inline_table_value(["a", "b"], [tedititem.int_value(1)])
+    test.assert(not tedititem.new_value_ok(short))
+
+    test.case("and its braces are part of the spelling, not decoration around it")
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditInlineTableValue,
+                                                               "{ a = 1")))
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditArray, "[1, 2]")))
+
+    test.case("a boolean has exactly two spellings")
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditBool, "yes")))
+    let d = parsed("b = false\n")
+    test.assert(teditdoc.bool_at(d, "b") == Some(false))
 
 @test
 fn test_the_constructors_produce_the_ordinary_spelling() [io]

@@ -1,0 +1,482 @@
+// teditroundtrip_tests.nv — the two tests nobody writes: the file that
+// is only read, and the file that is changed in one place.
+//
+// THE ASSERTION THIS SUITE EXISTS FOR: `render(parse(text)) == text`
+// for a document written the way a person writes one — comments on
+// their own lines and after values, blank lines, mixed indentation, an
+// inline table, an array with spaces inside it, and a multi-line
+// string. Every other suite here asserts about an edit; this one
+// asserts what happens when there is no edit at all, which is the claim
+// the whole package rests on.
+//
+// The second claim it exists for is the other half of the same thing:
+// an edit that names one value must leave every OTHER byte identical,
+// and a deletion must take the entry's own line and the comment that
+// documented it without leaving a blank behind. Both are asserted
+// against the original text with the one run cut out, rather than
+// against a contains() that a rearrangement would also satisfy.
+
+use std.test
+use std.list
+use std.str
+use std.bytes
+use teditdoc
+use teditconv
+use teditfmt
+use tedititem
+use tomlnode
+
+// A document with every feature that has ever broken a naive editor,
+// and no two lines alike, so a test that claims "nothing else moved"
+// can name the run it expected to move.
+// The document `text` parses to.  A fixture that does not parse is a defect in
+// the test, so it stops the run with the fixture named.
+fn parsed(text: Str) -> teditdoc.TeditDoc
+    let Ok(d) = teditdoc.parse(text) else core.panic.panic("the fixture does not parse")
+    d
+
+fn rich() -> Str
+    let lines = ["# A document written the way a person writes one.",
+                 "title = \"demo\"        # trailing comment",
+                 "",
+                 "  [server]",
+                 "  host = \"localhost\"",
+                 "  # The port the demo listens on.",
+                 "  port = 8080",
+                 "\tdb = { name = \"app\", pool = 4 }",
+                 "  motd = \"\"\"",
+                 "  Two lines.",
+                 "  \"\"\"",
+                 "",
+                 "[empty]",
+                 "",
+                 "[array]",
+                 "nums = [ 1, 2, 3 ]",
+                 ""]
+    list.join(lines, "\n")
+
+// Whether a document's own tree still says what its rendered bytes say.
+//
+// THE INVARIANT A SPAN-BASED EDITOR BREAKS.  The tree is the document
+// the edits produced and the bytes are the document a reader sees, and
+// an edit that moves one without the other leaves a file that disagrees
+// with the tool that produced it — a line in the file the tree has
+// dropped, or a tree that has forgotten a line still in the file.
+// Parsing the render and comparing the two trees is what catches it.
+fn bytes_and_tree_agree(d: teditdoc.TeditDoc) -> Bool []
+    match teditconv.to_value(d)
+        Err(_) => false
+        Ok(v)  =>
+            match teditdoc.parse(teditdoc.render(d))
+                Err(_)    => false
+                Ok(again) => teditconv.value_eq(again, v)
+
+@test
+fn test_a_document_that_is_only_read_comes_back_byte_identical() [io]
+    let d = parsed(rich())
+
+    test.case("nothing was edited, so nothing is reported as changed")
+    test.assert(teditdoc.is_untouched(d))
+    test.assert(list.len(teditdoc.edits(d)) == 0)
+    test.assert(teditdoc.made_count(d) == 0)
+
+    test.case("THE CLAIM: the render is the input, byte for byte")
+    test.assert(teditdoc.render(d) == rich())
+
+    test.case("and the length agrees with it")
+    test.assert(teditdoc.render_len(d) == str.len(rich()))
+
+    test.case("the byte route agrees too, and parses back to the same bytes")
+    let raw = bytes.from_str(rich())
+    let e = teditdoc.parse_bytes(raw)!
+    test.assert(bytes.len(teditdoc.render_bytes(e)) == bytes.len(raw))
+    test.assert(teditdoc.render_bytes(e) == raw)
+
+    test.case("the comments and the blank lines are still where the author put them")
+    test.assert(str.contains(teditdoc.render(d), "# A document written the way a person writes one.\n"))
+    test.assert(str.contains(teditdoc.render(d), "  # The port the demo listens on.\n"))
+    test.assert(str.contains(teditdoc.render(d), "\n\n[empty]\n"))
+
+    test.case("the inline table reads back member by member")
+    test.assert(teditdoc.str_at(d, "server.db.name") == Some("app"))
+    test.assert(teditdoc.int_at(d, "server.db.pool") == Some(4))
+
+    test.case("the multi-line string keeps its newlines, and its own bytes beside them")
+    test.assert(teditdoc.str_at(d, "server.motd") == Some("  Two lines.\n  "))
+
+    test.case("the indentation is the author's, tab and all")
+    test.assert(str.contains(teditdoc.render(d), "\tdb = { name = \"app\", pool = 4 }\n"))
+
+    test.case("and the array with spaces inside its brackets is untouched")
+    test.assert(str.contains(teditdoc.render(d), "nums = [ 1, 2, 3 ]\n"))
+
+@test
+fn test_an_edit_that_changes_nothing_writes_nothing() [io]
+    let d = parsed(rich())
+
+    test.case("setting a value to the bytes it already has is not an edit")
+    let d2 = teditdoc.set(d, "server.port", tedititem.int_value(8080),
+                          teditfmt.defaults())!
+    test.assert(teditdoc.is_untouched(d2))
+    test.assert(list.len(teditdoc.edits(d2)) == 0)
+    test.assert(teditdoc.render(d2) == rich())
+
+    test.case("but the same number in another spelling IS an edit — the bytes are the document")
+    let d3 = teditdoc.set(d, "server.port", tedititem.int_value_base(8080, 16),
+                          teditfmt.defaults())!
+    test.assert(not teditdoc.is_untouched(d3))
+    test.assert(list.len(teditdoc.edits(d3)) == 1)
+    test.assert(str.contains(teditdoc.render(d3), "port = 0x1f90\n"))
+
+@test
+fn test_a_member_of_a_composite_is_a_value_of_its_own() [io]
+    let d = parsed(rich())
+
+    test.case("the members of an inline table are read as their own values, not as the braces")
+    test.assert(teditdoc.int_at(d, "server.db.pool") == Some(4))
+    test.assert(teditdoc.str_at(d, "server.db.name") == Some("app"))
+
+    test.case("and a member read as the kind it is not answers None rather than a wrong value")
+    test.assert(teditdoc.int_at(d, "server.db.name") == None)
+    test.assert(teditdoc.str_at(d, "server.db.pool") == None)
+
+    test.case("the value's own bytes stop where the member does")
+    let span = teditdoc.span_of(d, "server.db.pool")!
+    test.assert(str.slice(rich(), span.0, span.1) == "4")
+
+    test.case("THE CLAIM: setting one member leaves the braces and the other member alone")
+    let d2 = teditdoc.set(d, "server.db.pool", tedititem.int_value(5),
+                          teditfmt.defaults())!
+    test.assert(list.len(teditdoc.edits(d2)) == 1)
+    test.assert(str.contains(teditdoc.render(d2), "\tdb = { name = \"app\", pool = 5 }\n"))
+    test.assert(str.replace(rich(), "pool = 4", "pool = 5") == teditdoc.render(d2))
+
+    test.case("an array's elements are its values, one each")
+    let ns = teditconv.value_at(d, "array.nums")!
+    let many = match ns
+        tomlnode.TomlArray(elems) => list.len(elems)
+        _                         => 0 - 1
+    test.assert(many == 3)
+
+    test.case("and setting an element rewrites that element rather than the whole array")
+    let d3 = teditdoc.set(d, "array.nums.\"\"", tedititem.int_value(9),
+                          teditfmt.defaults())!
+    test.assert(list.len(teditdoc.edits(d3)) == 1)
+    test.assert(teditdoc.render(d3) == str.replace(rich(), "nums = [ 1, 2, 3 ]", "nums = [ 9, 2, 3 ]"))
+
+@test
+fn test_one_value_changes_and_nothing_else_moves() [io]
+    let d = parsed(rich())
+    let span = teditdoc.span_of(d, "title")!
+    let d2 = teditdoc.set(d, "title", tedititem.string_value("renamed"),
+                          teditfmt.defaults())!
+    let out = teditdoc.render(d2)
+
+    test.case("one splice, and one run of produced bytes")
+    test.assert(list.len(teditdoc.edits(d2)) == 1)
+    test.assert(teditdoc.made_count(d2) == 1)
+
+    test.case("THE CLAIM: the output is the input with exactly the value's bytes replaced")
+    let expected = str.slice(rich(), 0, span.0) + "\"renamed\"" + str.slice(rich(), span.1, str.len(rich()))
+    test.assert(out == expected)
+
+    test.case("so the trailing comment on that very line survived, spacing intact")
+    test.assert(str.contains(out, "title = \"renamed\"        # trailing comment\n"))
+
+    test.case("and the inline table further down did not move")
+    test.assert(str.contains(out, "\tdb = { name = \"app\", pool = 4 }\n"))
+
+    test.case("nor did the multi-line string")
+    test.assert(str.contains(out, "  motd = \"\"\"\n  Two lines.\n  \"\"\"\n"))
+
+@test
+fn test_deleting_an_entry_takes_its_line_and_its_comment() [io]
+    let d = parsed(rich())
+    let d2 = teditdoc.remove(d, "server.port")!
+    let out = teditdoc.render(d2)
+
+    test.case("the entry is gone")
+    test.assert(not teditdoc.contains(d2, "server.port"))
+
+    test.case("THE CLAIM: its comment and its line went, and nothing else did")
+    let expected = str.replace(rich(), "  # The port the demo listens on.\n  port = 8080\n", "")
+    test.assert(out == expected)
+
+    test.case("no blank was left where the line was")
+    test.assert(str.contains(out, "  host = \"localhost\"\n\tdb = { name = \"app\", pool = 4 }\n"))
+
+    test.case("and the line above it is still exactly as the author wrote it")
+    test.assert(str.contains(out, "  host = \"localhost\"\n"))
+
+@test
+fn test_a_second_edit_of_one_entry_replaces_the_first_rather_than_stacking() [io]
+    let d = parsed(rich())
+    let d2 = teditdoc.set(d, "title", tedititem.string_value("first"),
+                          teditfmt.defaults())!
+    let d3 = teditdoc.set(d2, "title", tedititem.string_value("second"),
+                          teditfmt.defaults())!
+
+    test.case("the second edit is still one splice, against the same original offsets")
+    test.assert(list.len(teditdoc.edits(d3)) == 1)
+
+    test.case("the newest value is the one that renders")
+    test.assert(str.contains(teditdoc.render(d3), "title = \"second\""))
+    test.assert(not str.contains(teditdoc.render(d3), "title = \"first\""))
+
+    test.case("the document the first edit answered still renders its own bytes")
+    test.assert(str.contains(teditdoc.render(d2), "title = \"first\""))
+
+    test.case("and the document it started from is untouched, so its spans are still valid")
+    test.assert(teditdoc.is_untouched(d))
+    test.assert(d3.original == rich())
+
+    test.case("an edit re-run against the original replaces what the first one wrote")
+    let again = teditdoc.set(d, "title", tedititem.string_value("second"),
+                             teditfmt.defaults())!
+    test.assert(list.len(teditdoc.edits(again)) == 1)
+    test.assert(str.contains(teditdoc.render(again), "title = \"second\""))
+
+    test.case("STALE SPANS: an older document's spans still name the original's bytes")
+    let span = teditdoc.span_of(d, "title")!
+    test.assert(str.slice(d3.original, span.0, span.1) == "\"demo\"")
+    test.assert(teditdoc.str_at(d, "title") == Some("demo"))
+
+    test.case("a value an edit rewrote has no span in the original, so the answer is degenerate")
+    let moved = teditdoc.span_of(d2, "title")!
+    test.assert(moved.0 == moved.1)
+    test.assert(str.slice(d2.original, moved.0, moved.0 + 5) == "title")
+
+    test.case("and the second edit replaced only the value's bytes, nothing around them")
+    test.assert(str.replace(rich(), "\"demo\"", "\"second\"") == teditdoc.render(d3))
+
+@test
+fn test_an_entry_this_package_inserted_can_be_edited_again() [io]
+    let d = parsed(rich())
+    let d2 = teditdoc.insert(d, "server.extra", tedititem.int_value(1),
+                             teditdoc.policy_of(d))!
+    let d3 = teditdoc.set(d2, "server.extra", tedititem.int_value(2),
+                          teditdoc.policy_of(d))!
+
+    test.case("the entry was created at the end of its table, indented the way that table is")
+    test.assert(str.contains(teditdoc.render(d2), "  \"\"\"\n  extra = 1\n"))
+
+    test.case("the default policy writes the same line with no indentation at all")
+    let plain = teditdoc.insert(d, "server.extra", tedititem.int_value(1),
+                                teditfmt.defaults())!
+    test.assert(str.contains(teditdoc.render(plain), "  \"\"\"\nextra = 1\n"))
+
+    test.case("THE CLAIM: editing what the insert wrote rewrites that text and adds no second line")
+    test.assert(list.len(teditdoc.edits(d3)) == 1)
+    test.assert(str.contains(teditdoc.render(d3), "  extra = 2\n"))
+    test.assert(not str.contains(teditdoc.render(d3), "extra = 1"))
+
+    test.case("AN ENTRY THIS PACKAGE WROTE COMES OUT TOO — line, indent and all")
+    let gone = teditdoc.remove(d2, "server.extra")!
+    test.assert(not teditdoc.contains(gone, "server.extra"))
+    test.assert(not str.contains(teditdoc.render(gone), "extra = 1"))
+
+    test.case("and taking it out leaves the bytes the file had before it was written")
+    test.assert(teditdoc.render(gone) == rich())
+
+    test.case("while an entry the author wrote comes out as it always did")
+    let d4 = teditdoc.remove(d2, "server.port")!
+    test.assert(not teditdoc.contains(d4, "server.port"))
+
+// What a removal does with the bytes an edit wrote, which are in no
+// original range to be spliced over.
+//
+// The claim each case makes is the same one, and it is the reason the
+// suite is called round-trip: after the removal, RENDERED AND PARSED
+// AGAIN, the document says what it said before — `value_eq` against the
+// tree of its own render. That is the assertion that catches a removal
+// which took the tree out and left the line behind, which is exactly
+// what a removal working only from spans does.
+@test
+fn test_a_removal_takes_out_what_an_edit_wrote_and_leaves_the_rest() [io]
+    test.case("a table the edit created from nothing comes out whole")
+    let made = teditdoc.insert(parsed("[t]\nx = 1\n"), "u.v",
+                               tedititem.int_value(2), teditfmt.defaults())!
+    test.assert(str.contains(teditdoc.render(made), "[u]\nv = 2\n"))
+    let gone = teditdoc.remove(made, "u")!
+    test.assert(not teditdoc.contains(gone, "u"))
+    test.assert(teditdoc.render(gone) == "[t]\nx = 1\n")
+    test.assert(bytes_and_tree_agree(gone))
+
+    test.case("a parsed table with a written entry under it comes out whole too")
+    let both = teditdoc.insert(parsed("[t]\nx = 1\n"), "t.y",
+                               tedititem.int_value(2), teditfmt.defaults())!
+    test.assert(teditdoc.render(both) == "[t]\nx = 1\ny = 2\n")
+    let none = teditdoc.remove(both, "t")!
+    test.assert(not teditdoc.contains(none, "t"))
+    test.assert(teditdoc.render(none) == "")
+    test.assert(bytes_and_tree_agree(none))
+
+    test.case("and the entry the edit wrote comes out on its own, leaving the parsed one")
+    let just = teditdoc.remove(both, "t.y")!
+    test.assert(teditdoc.render(just) == "[t]\nx = 1\n")
+    test.assert(bytes_and_tree_agree(just))
+
+    test.case("TWO ENTRIES AT ONE OFFSET ARE ONE CHANGE, so both can be edited")
+    let two = teditdoc.insert(teditdoc.insert(parsed("a = 1\n"), "b",
+                                              tedititem.int_value(2),
+                                              teditfmt.defaults())!,
+                                              "c",
+                              tedititem.int_value(3), teditfmt.defaults())!
+    test.assert(teditdoc.render(two) == "a = 1\nb = 2\nc = 3\n")
+    test.assert(list.len(teditdoc.edits(two)) == 1)
+
+    test.case("which is what makes the second one's value editable rather than unfindable")
+    let three = teditdoc.set(two, "c", tedititem.int_value(4), teditfmt.defaults())!
+    test.assert(teditdoc.render(three) == "a = 1\nb = 2\nc = 4\n")
+
+    test.case("and the second one removable, taking its line and not the first one's")
+    let two2 = teditdoc.remove(two, "c")!
+    test.assert(teditdoc.render(two2) == "a = 1\nb = 2\n")
+    test.assert(bytes_and_tree_agree(two2))
+
+    test.case("the same holds for the second entry added to a table")
+    let add = teditdoc.insert(teditdoc.insert(parsed("[t]\nx = 1\n"), "t.y",
+                                              tedititem.int_value(2),
+                                              teditfmt.defaults())!,
+                                              "t.z",
+                              tedititem.int_value(3), teditfmt.defaults())!
+    test.assert(teditdoc.render(add) == "[t]\nx = 1\ny = 2\nz = 3\n")
+    test.assert(teditdoc.render(teditdoc.set(add, "t.z", tedititem.int_value(9),
+                                             teditfmt.defaults())!) == "[t]\nx = 1\ny = 2\nz = 9\n")
+    test.assert(teditdoc.render(teditdoc.remove(add, "t.z")!) == "[t]\nx = 1\ny = 2\n")
+
+    test.case("taking out everything an edit wrote leaves the file it found")
+    let many = teditdoc.insert(add, "t.w", tedititem.int_value(4), teditfmt.defaults())!
+    let less = teditdoc.remove(teditdoc.remove(many, "t.w")!, "t.z")!
+    let back = teditdoc.remove(less, "t.y")!
+    test.assert(teditdoc.render(back) == "[t]\nx = 1\n")
+    test.assert(bytes_and_tree_agree(back))
+
+    test.case("an indented written entry comes out line, indent and all")
+    let d = parsed("  [t]\n  x = 1\n")
+    let indented = teditdoc.insert(d, "t.y", tedititem.string_value("b"), teditdoc.policy_of(d))!
+    test.assert(str.contains(teditdoc.render(indented), "\n  y = \"b\"\n"))
+    test.assert(teditdoc.render(teditdoc.remove(indented, "t.y")!) == "  [t]\n  x = 1\n")
+
+    test.case("and a removal from a document with no edits at all is still a splice in the original")
+    let d2 = parsed("[t]\nx = 1\ny = 2\n")
+    test.assert(teditdoc.render(teditdoc.remove(d2, "t.x")!) == "[t]\ny = 2\n")
+
+// A removal that reaches a value an edit wrote INSIDE a line the
+// removal is taking out.
+//
+// THE BYTES AN EDIT WROTE ARE NOT IN THE RUN BEING REMOVED, and a
+// removal that only skips original bytes leaves them in the file: the
+// render walks the splices in offset order, so the edit's text was
+// emitted after the run that was supposed to take it away.  `x = 1` set
+// to `x = 123456` and then removed came back as `3456`, and a table
+// whose member had been set came back as the tail of that member's
+// value.  Every case here is the same claim: after the removal, the
+// bytes and the tree still say one thing, and the entry's line — and
+// nothing but it — is gone.
+@test
+fn test_a_removal_takes_out_a_value_an_edit_wrote_inside_it() [io]
+    test.case("THE LEAK: a longer value an edit wrote does not come back as its own tail")
+    let d = parsed("x = 1\ny = 2\n")
+    let set = teditdoc.set(d, "x", tedititem.int_value(123456), teditfmt.defaults())!
+    let gone = teditdoc.remove(set, "x")!
+    test.assert(not teditdoc.contains(gone, "x"))
+    test.assert(teditdoc.render(gone) == "y = 2\n")
+    test.assert(bytes_and_tree_agree(gone))
+
+    test.case("nor does a shorter one leave the rest of the line behind")
+    let less = teditdoc.set(d, "x", tedititem.int_value(7), teditfmt.defaults())!
+    test.assert(teditdoc.render(teditdoc.remove(less, "x")!) == "y = 2\n")
+
+    test.case("and the edit BELOW the one being removed is still that edit")
+    let both = teditdoc.set(set, "y", tedititem.int_value(99), teditfmt.defaults())!
+    let one = teditdoc.remove(both, "x")!
+    test.assert(teditdoc.render(one) == "y = 99\n")
+    test.assert(bytes_and_tree_agree(one))
+
+    test.case("taking a whole table out takes the member an edit rewrote with it")
+    let t = parsed("[t]\nx = 1\n[u]\ny = 2\n")
+    let t2 = teditdoc.set(t, "t.x", tedititem.int_value(999), teditfmt.defaults())!
+    let t3 = teditdoc.remove(t2, "t")!
+    test.assert(not teditdoc.contains(t3, "t"))
+    test.assert(teditdoc.render(t3) == "[u]\ny = 2\n")
+    test.assert(bytes_and_tree_agree(t3))
+
+    test.case("and so does a table holding both a written entry and a rewritten one")
+    let made = teditdoc.insert(t, "t.z", tedititem.int_value(3), teditfmt.defaults())!
+    let made2 = teditdoc.set(made, "t.x", tedititem.int_value(777), teditfmt.defaults())!
+    test.assert(teditdoc.render(made2) == "[t]\nx = 777\nz = 3\n[u]\ny = 2\n")
+    let none = teditdoc.remove(made2, "t")!
+    test.assert(teditdoc.render(none) == "[u]\ny = 2\n")
+    test.assert(bytes_and_tree_agree(none))
+
+// Taking a member out of a composite value, where a member's own bytes
+// ARE NOT ITS OWN LINE: the comma between it and the member beside it
+// belongs to neither of them.
+//
+// A REMOVAL THAT LEAVES THE COMMA WRITES A FILE NOBODY CAN OPEN —
+// `{ , y = 2 }`, `[ 1, , 3 ]` — while answering that the member is gone.
+// The comma after the member goes with it, and when there is none, the
+// member is the last one and the comma before it goes instead.  Every
+// case is checked by parsing the render back, which is the only
+// assertion that a removal of a member has more to satisfy than a
+// removal of a line.
+@test
+fn test_a_member_is_taken_out_with_its_comma() [io]
+    test.case("the first of two members takes the comma after it")
+    let d = parsed("a = { x = 1, y = 2 }\n")
+    let no_x = teditdoc.remove(d, "a.x")!
+    test.assert(teditdoc.render(no_x) == "a = { y = 2 }\n")
+    test.assert(bytes_and_tree_agree(no_x))
+
+    test.case("and the last takes the comma before it")
+    let no_y = teditdoc.remove(d, "a.y")!
+    test.assert(teditdoc.render(no_y) == "a = { x = 1 }\n")
+    test.assert(bytes_and_tree_agree(no_y))
+
+    test.case("the only member leaves a table with no members, which is still TOML")
+    let one = parsed("a = { x = 1 }\n")
+    test.assert(teditdoc.render(teditdoc.remove(one, "a.x")!) == "a = { }\n")
+
+    test.case("a member of a member, which is the run inside a run")
+    let nest = parsed("a = { p = { x = 1, y = 2 }, q = 3 }\n")
+    test.assert(teditdoc.render(teditdoc.remove(nest, "a.p.x")!) == "a = { p = { y = 2 }, q = 3 }\n")
+    let no_p = teditdoc.remove(nest, "a.p")!
+    test.assert(teditdoc.render(no_p) == "a = { q = 3 }\n")
+    test.assert(bytes_and_tree_agree(no_p))
+
+    test.case("a member whose value an edit rewrote comes out with the comma, not with the braces")
+    let d2 = teditdoc.set(d, "a.x", tedititem.int_value(123456), teditfmt.defaults())!
+    test.assert(teditdoc.render(d2) == "a = { x = 123456, y = 2 }\n")
+    test.assert(teditdoc.render(teditdoc.remove(d2, "a.x")!) == "a = { y = 2 }\n")
+
+    test.case("a member whose value holds a comma of its own still ends where its value ends")
+    let quoted = parsed("a = { x = \"1,2\", y = 3 }\n")
+    test.assert(teditdoc.render(teditdoc.remove(quoted, "a.x")!) == "a = { y = 3 }\n")
+
+    test.case("an array's elements are the same shape, one line or many")
+    let arr = parsed("nums = [ 1, 2, 3 ]\n")
+    test.assert(teditdoc.render(teditdoc.remove(arr, "nums.\"\"")!) == "nums = [ 2, 3 ]\n")
+    let lines = parsed("nums = [\n  1,\n  2,\n  3,\n]\n")
+    let first = teditdoc.remove(lines, "nums.\"\"")!
+    test.assert(teditdoc.render(first) == "nums = [\n  2,\n  3,\n]\n")
+    test.assert(bytes_and_tree_agree(first))
+
+    test.case("and an element's line, comment and all, goes with it")
+    let com = parsed("nums = [\n  1, # one\n  2,\n]\n")
+    test.assert(teditdoc.render(teditdoc.remove(com, "nums.\"\"")!) == "nums = [ # one\n  2,\n]\n")
+
+    test.case("AN ENTRY IN A TABLE IS NOT A MEMBER and keeps its whole line")
+    let t = parsed("[t]\nx = 1\ny = 2\n")
+    test.assert(teditdoc.render(teditdoc.remove(t, "t.x")!) == "[t]\ny = 2\n")
+
+    test.case("while a member of a table an edit REWROTE is refused rather than half-taken")
+    let rw = teditdoc.set(d, "a", tedititem.inline_table_value(["x", "y"],
+                           [tedititem.int_value(5), tedititem.int_value(6)]),
+                           teditfmt.defaults())!
+    test.assert(teditdoc.render(rw) == "a = { x = 5, y = 6 }\n")
+    match teditdoc.remove(rw, "a.x")
+        Ok(_)   => test.assert(false)
+        Err(er) => test.assert(str.contains(er.message(), "an entry this document can take out"))
+    test.case("and the value the edit wrote comes out whole")
+    test.assert(teditdoc.render(teditdoc.remove(rw, "a")!) == "")

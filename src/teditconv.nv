@@ -1,7 +1,5 @@
 // teditconv.nv — the bridge to toml-nv's value tree.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // TWO TYPES, TWO LAWS, ONE DIRECTION THAT IS FREE.  toml-nv's
 // `TomlValue` is a VALUE: two trees holding the same data are the same
 // tree, and `tomlnode.equal` says so.  A `TeditDoc` is a DOCUMENT: two
@@ -35,9 +33,399 @@
 
 use teditdoc
 use tediterr
-use tedititem
 use teditfmt
+use tedititem
+use teditkey
 use tomlnode
+use tomlread
+use tomlwrite
+use teditdoc.{ TeditDoc, TeditSplice }
+use tomlnode.{ TomlPair }
+
+// ── Reading a value out of a document ────────────────────────────────
+
+// The dotted path of a child, with the name quoted as its own bytes
+// need.
+//
+// A private twin of `teditkey.path_of`, which takes the whole list: a
+// walk builds one segment at a time and a name with a dot in it has to
+// be quoted here or the path would name two segments.
+fn under_path(path: Str, name: Str) -> Str
+    let one = teditkey.path_of_names([name])
+    if path == ""
+        return one
+    path + "." + one
+
+// The pair a table carries under a name, or `None`.
+fn find_pair(pairs: [tomlnode.TomlPair], key: Str) -> ?tomlnode.TomlPair
+    for p in pairs
+        if p.key == key
+            return Some(p)
+    None
+
+// Whether a value is a table, in either spelling.
+fn is_table(v: tomlnode.TomlValue) -> Bool
+    match v
+        TomlTable(_) => true
+        _            => false
+
+// Whether an item holds a table, in either spelling.
+//
+// The same question as `is_table` one level down, where the answer is
+// the item's KIND for a header table and its value kind for a pair.
+fn is_table_entry(it: tedititem.TeditItem) -> Bool
+    if it.kind != TeditKeyValue
+        return true
+    it.value_kind == TeditInlineTableValue
+
+// The pairs of a table value, for a caller that has already matched
+// it.
+fn table_pairs(v: tomlnode.TomlValue) -> [tomlnode.TomlPair]
+    match v
+        TomlTable(pairs) => pairs[:]
+        // cov: skip — unreachable: both callers pass a node they have already found to be a table
+        _                => []
+
+// Which kind of value a tree node is, under this package's own names.
+fn kind_of_value(v: tomlnode.TomlValue) -> tedititem.TeditValueKind
+    match v
+        // cov: skip — unreachable: the callers ask the kind of a pair's value; a table is spelled by the caller
+        TomlTable(_)             => TeditInlineTableValue
+        TomlArray(_)             => TeditArray
+        TomlStr(_)               => TeditStr
+        TomlInt(_)               => TeditInt
+        TomlFloat(_)             => TeditFloat
+        TomlBool(_)              => TeditBool
+        TomlOffsetDateTime(_, _) => TeditOffsetDateTime
+        TomlLocalDateTime(_)     => TeditLocalDateTime
+        TomlLocalDate(_)         => TeditLocalDate
+        TomlLocalTime(_)         => TeditLocalTime
+
+// One scalar, read by toml-nv's own reader.
+//
+// THIS PACKAGE DECIDED WHERE THE VALUE'S BYTES END AND toml-nv DECIDES
+// WHAT THEY ARE, which is why the scalar arms go through
+// `tomlread.parse_value` rather than reading the digits here: a
+// document may hold a spelling this package parsed leniently and
+// toml-nv refuses — an impossible date is the case that exists — and
+// the refusal is answered here, at the crossing, rather than left for
+// whoever reads the tree next.
+//
+// `path` is the enclosing entry's path and not the scalar's own, for
+// the one case where it matters: an element of an array has no path
+// this package could resolve, and a refusal that names the array is
+// more use than one that names a position.
+fn scalar_of(d: teditdoc.TeditDoc, path: Str,
+             i: Int) -> Result<tomlnode.TomlValue, tediterr.TeditError> []
+    let it = d.items[i]
+    let text = teditdoc.raw_str(d, it.repr)
+    match tomlread.parse_value(text)
+        Ok(v)  => Ok(v)
+        Err(e) =>
+            let (line, col) = teditdoc.position_of(d, path)
+            Err(tediterr.TeditParseFailed(line: line, col: col, why: e.message()))
+
+// The value one item holds, walking its children.
+//
+// A container is read structurally — its members are already items of
+// this document, and building them again by re-parsing the braces
+// would make the tree disagree with the document it came from — and a
+// scalar is handed to the reader above.
+fn value_of_index(d: teditdoc.TeditDoc, path: Str,
+                  i: Int) -> Result<tomlnode.TomlValue, tediterr.TeditError> []
+    let it = d.items[i]
+    if it.kind != TeditKeyValue
+        return table_of(d, path, it.children)
+    if it.value_kind == TeditArray
+        let vs = array_of(d, path, it.children)!
+        return Ok(TomlArray(vs))
+    if it.value_kind == TeditInlineTableValue
+        return table_of(d, path, it.children)
+    scalar_of(d, path, i)
+
+// The elements of an array value, in document order.
+fn array_of(d: teditdoc.TeditDoc, path: Str,
+            cs: [Int]) -> Result<[tomlnode.TomlValue], tediterr.TeditError> []
+    var out: [tomlnode.TomlValue] = []
+    for c in cs
+        let v = value_of_index(d, path, c)!
+        list.push(out, v)
+    Ok(out)
+
+// A table, as a tree.
+fn table_of(d: teditdoc.TeditDoc, path: Str,
+            cs: [Int]) -> Result<tomlnode.TomlValue, tediterr.TeditError> []
+    let vs = pairs_of(d, path, cs)!
+    Ok(tomlnode.table(vs))
+
+// A table's pairs, in document order.
+//
+// CONSECUTIVE `[[header]]` ELEMENTS OF ONE NAME BECOME ONE PAIR whose
+// value is the array of them.  That is what makes `to_value` answer
+// the tree toml-nv's own reader answers for the same file: an array of
+// tables is an array of tables to both, and a document that spells it
+// with headers is not a document that holds something else.
+fn pairs_of(d: teditdoc.TeditDoc, path: Str,
+            cs: [Int]) -> Result<[tomlnode.TomlPair], tediterr.TeditError> []
+    var out: [tomlnode.TomlPair] = []
+    var i = 0
+    while i < list.len(cs)
+        let it = d.items[cs[i]]
+        if it.kind == TeditArrayTable
+            let name = it.key.name
+            var elems: [tomlnode.TomlValue] = []
+            var going = true
+            while i < list.len(cs) and going
+                let more = d.items[cs[i]]
+                if more.kind == TeditArrayTable and more.key.name == name
+                    let v = value_of_index(d, path, cs[i])!
+                    list.push(elems, v)
+                    i = i + 1
+                else
+                    going = false
+            list.push(out, TomlPair { key: name, value: TomlArray(elems) })
+        else
+            let v = value_of_index(d, path, cs[i])!
+            list.push(out, TomlPair { key: it.key.name, value: v })
+            i = i + 1
+    Ok(out)
+
+// ── Writing a value into a document ──────────────────────────────────
+
+// A value spelled under a policy.
+//
+// The twin of `new_value_of`, which has no policy to spell with: the
+// two differ in the string arm and nowhere else.
+fn value_under(v: tomlnode.TomlValue, p: teditfmt.TeditPolicy) -> tedititem.TeditNewValue
+    match v
+        TomlStr(text)    => tedititem.raw_value(TeditStr, teditfmt.quote_string(text, p))
+        TomlInt(n)       => tedititem.int_value(n)
+        TomlFloat(f)     => tedititem.float_value(f)
+        TomlBool(b)      => tedititem.bool_value(b)
+        TomlArray(items) =>
+            tedititem.array_value(items |> list.map(x => value_under(x, p)))
+        TomlTable(pairs) =>
+            tedititem.inline_table_value(pairs |> list.map(q => q.key),
+                                         pairs |> list.map(q => value_under(q.value, p)))
+        _                => tedititem.raw_value(kind_of_value(v), tomlwrite.value_to_string(v))
+
+// A key as a document writes it.
+fn key_text(name: Str) -> Str
+    teditkey.render(teditkey.key_auto(name))
+
+// A key-value line, without the newline that ends it.
+fn line_text(q: tomlnode.TomlPair, depth: Int, p: teditfmt.TeditPolicy) -> Str
+    teditfmt.indent_for(depth, p) + key_text(q.key) + teditfmt.eq_separator(p)
+        + value_text(q.value, depth, p) + "\n"
+
+// An inline table, `{ a = 1, b = 2 }`, under a policy.
+fn table_text(pairs: [tomlnode.TomlPair], depth: Int, p: teditfmt.TeditPolicy) -> Str
+    if list.len(pairs) == 0
+        if p.space_in_braces
+            return "{  }"
+        return "{}"
+    var parts: [Str] = []
+    for q in pairs
+        list.push(parts, key_text(q.key) + teditfmt.eq_separator(p) + value_text(q.value, depth, p))
+    if p.space_in_braces
+        return "{ " + str.join(parts, ", ") + " }"
+    "{" + str.join(parts, ",") + "}"
+
+// One value, as it would appear on the right of an `=`.
+//
+// A string is the policy's spelling of it; every other scalar is
+// toml-nv's own writer's, which is where the float rules and the
+// date-time spelling come from.
+fn value_text(v: tomlnode.TomlValue, depth: Int, p: teditfmt.TeditPolicy) -> Str
+    match v
+        TomlStr(text)    => teditfmt.quote_string(text, p)
+        TomlTable(pairs) => table_text(pairs, depth, p)
+        TomlArray(items) =>
+            var parts: [Str] = []
+            for x in items
+                list.push(parts, value_text(x, depth + 1, p))
+            if p.wrap_arrays_over >= 0 and list.len(items) > p.wrap_arrays_over
+                let pad = teditfmt.indent_for(depth + 1, p)
+                return "[\n" + str.join(parts |> list.map(t => pad + t), ",\n")
+                    + ",\n" + teditfmt.indent_for(depth, p) + "]"
+            "[" + str.join(parts, ", ") + "]"
+        _                => tomlwrite.value_to_string(v)
+
+// Whether an array is written as `[[name]]` blocks rather than as one
+// value.
+//
+// Only when every element is a table and there is at least one: an
+// empty array is `[]`, and an array of anything else has no header
+// spelling at all.
+fn array_of_tables(items: [tomlnode.TomlValue]) -> Bool
+    if list.len(items) == 0
+        return false
+    for x in items
+        if not is_table(x)
+            return false
+    true
+
+// A table body, under a policy: its key-value lines and the headers of
+// its sub-tables, in the tree's own order.
+//
+// `started` is whether anything has been written above this body, so
+// the blank line a policy puts before a header is not written at the
+// very top of a file.  `depth` counts the table levels above, which
+// for a document with a header per level is the header count, and is
+// what the policy's indentation is measured in.
+fn body_text(pairs: [tomlnode.TomlPair], path: Str, depth: Int, started: Bool,
+             p: teditfmt.TeditPolicy) -> Result<Str, tediterr.TeditError> []
+    var out = ""
+    var before = started
+    for q in pairs
+        let here = under_path(path, q.key)
+        match q.value
+            TomlTable(sub)   =>
+                if p.table_style == TeditInlineStyle
+                    out = out + line_text(q, depth, p)
+                    before = true
+                else
+                    var gap = ""
+                    if before
+                        gap = str.repeat("\n", p.blank_lines_before_table)
+                    let inner = body_text(sub, here, depth + 1, true, p)!
+                    out = out + gap + "[" + here + "]\n" + inner
+                    before = true
+            TomlArray(items) =>
+                if array_of_tables(items) and p.table_style != TeditInlineStyle
+                    for x in items
+                        var gap = ""
+                        if before
+                            gap = str.repeat("\n", p.blank_lines_before_table)
+                        let inner = body_text(table_pairs(x), here, depth + 1, true, p)!
+                        out = out + gap + "[[" + here + "]]\n" + inner
+                        before = true
+                else
+                    out = out + line_text(q, depth, p)
+                    before = true
+            _                =>
+                out = out + line_text(q, depth, p)
+                before = true
+    Ok(out)
+
+// The text of a whole document, under a policy.
+fn doc_text(v: tomlnode.TomlValue, p: teditfmt.TeditPolicy) -> Result<Str, tediterr.TeditError> []
+    match v
+        TomlTable(pairs) => body_text(pairs, "", 0, false, p)
+        _                => Err(tediterr.TeditNotATable(path: "the root", found: tomlnode.type_name(v)))
+
+// Write a value at a path, changing only what differs.
+//
+// The tree walks and the document answers: an entry whose value is
+// already what the tree says is not written at all, which is what
+// keeps its comments, its spelling and its neighbours' bytes.
+fn apply_at(d: teditdoc.TeditDoc, path: Str, v: tomlnode.TomlValue,
+            p: teditfmt.TeditPolicy) -> Result<teditdoc.TeditDoc, tediterr.TeditError> []
+    let i = teditdoc.index_of(d, path)
+    if i < 0
+        return add_subtree(d, path, v, p)
+    let it = d.items[i]
+    if is_table(v)
+        if not is_table_entry(it)
+            return Err(tediterr.TeditWouldChangeShape(path: path,
+                                                      from: tediterr.with_article(tedititem.kind_name(it.value_kind)),
+                                                      to: "a table"))
+        var out = d
+        for q in table_pairs(v)
+            out = apply_at(out, under_path(path, q.key), q.value, p)!
+        return Ok(out)
+    if is_table_entry(it)
+        return Err(tediterr.TeditWouldChangeShape(path: path, from: "a table",
+                                                  to: tediterr.with_article(tedititem.kind_name(kind_of_value(v)))))
+    let have = value_of_index(d, path, i)!
+    if tomlnode.equal(have, v)
+        return Ok(d)
+    teditdoc.set(d, path, value_under(v, p), p)
+
+// Add a value at a path the document does not have.
+//
+// A table goes in as its entries, one insert each, so a document that
+// wants headers gets headers: the first entry of an absent table
+// writes the header and the rest find it.  Under the inline style the
+// whole table is one value, which is the spelling that style asked
+// for, and so is an empty table under either style — there is no
+// header to write for a table with no entries to put under it.
+fn add_subtree(d: teditdoc.TeditDoc, path: Str, v: tomlnode.TomlValue,
+               p: teditfmt.TeditPolicy) -> Result<teditdoc.TeditDoc, tediterr.TeditError> []
+    if is_table(v) and p.table_style != TeditInlineStyle and list.len(table_pairs(v)) > 0
+        var out = d
+        for q in table_pairs(v)
+            out = add_subtree(out, under_path(path, q.key), q.value, p)!
+        return Ok(out)
+    teditdoc.insert(d, path, value_under(v, p), p)
+
+// Remove every entry under `path` that the tree does not carry.
+//
+// The document's keys are read once and then acted on one at a time,
+// so a removal never shifts the name of the next entry to visit; the
+// values are the tree's, so an array is rewritten whole by
+// `apply_value` and has nothing left here to prune.
+fn prune(d: teditdoc.TeditDoc, path: Str, v: tomlnode.TomlValue,
+         p: teditfmt.TeditPolicy) -> Result<teditdoc.TeditDoc, tediterr.TeditError> []
+    let want = table_pairs(v)
+    var out = d
+    for k in teditdoc.keys_of(d, path)
+        let child = under_path(path, k.name)
+        match find_pair(want, k.name)
+            None    =>
+                out = teditdoc.remove(out, child)!
+            Some(q) =>
+                if is_table(q.value)
+                    out = prune(out, child, q.value, p)!
+    Ok(out)
+
+// The paths at which two values disagree.
+//
+// A table is compared pair by pair in the DOCUMENT's order first and
+// the tree's second, so a caller sees what is there before what is not;
+// everything else is one value and is either equal or the whole path.
+fn diff_value(have: tomlnode.TomlValue, want: tomlnode.TomlValue, path: Str) -> [Str]
+    if is_table(have) and is_table(want)
+        return table_diff(table_pairs(have), table_pairs(want), path)
+    if tomlnode.equal(have, want)
+        return []
+    [path]
+
+// Two tables' disagreement, in the order named above.
+fn table_diff(mine: [tomlnode.TomlPair], theirs: [tomlnode.TomlPair], path: Str) -> [Str]
+    var out: [Str] = []
+    for p in mine
+        match find_pair(theirs, p.key)
+            None    => ()
+            Some(q) =>
+                for s in diff_value(p.value, q.value, under_path(path, p.key))
+                    list.push(out, s)
+    for q in theirs
+        if find_pair(mine, q.key) == None
+            list.push(out, under_path(path, q.key))
+    out
+
+// Whether the document holds an entry the tree does not.
+//
+// The other half of equality, and the half `value_diff` deliberately
+// does not answer: `apply_value` leaves what the tree does not carry
+// alone, so a difference there is not a change this module would make
+// — but it is still the document not holding the tree's data.
+fn has_extra(have: tomlnode.TomlValue, want: tomlnode.TomlValue) -> Bool
+    if not is_table(have) or not is_table(want)
+        return false
+    let mine = table_pairs(have)
+    let theirs = table_pairs(want)
+    for p in mine
+        match find_pair(theirs, p.key)
+            None    =>
+                return true
+            Some(q) =>
+                if has_extra(p.value, q.value)
+                    return true
+    false
+
+// ── The crossing, one call at a time ─────────────────────────────────
 
 // The data a document holds, with the trivia dropped.
 //
@@ -65,7 +453,7 @@ use tomlnode
 //                 Err(_) => println("refused")
 // ```
 pub fn to_value(d: teditdoc.TeditDoc) -> Result<tomlnode.TomlValue, tediterr.TeditError> []
-    todo("toml-edit-nv.teditconv.to_value")
+    value_of_index(d, "", 0)
 
 // The value at one path, as toml-nv's tree.
 //
@@ -74,7 +462,10 @@ pub fn to_value(d: teditdoc.TeditDoc) -> Result<tomlnode.TomlValue, tediterr.Ted
 // of it away.
 pub fn value_at(d: teditdoc.TeditDoc,
                 path: Str) -> Result<tomlnode.TomlValue, tediterr.TeditError> []
-    todo("toml-edit-nv.teditconv.value_at")
+    let i = teditdoc.index_of(d, path)
+    if i < 0
+        return Err(tediterr.TeditNoSuchPath(path: path))
+    value_of_index(d, path, i)
 
 // A document written from a value tree under a policy.
 //
@@ -86,9 +477,24 @@ pub fn value_at(d: teditdoc.TeditDoc,
 // Key order is the tree's own order, because `TomlTable` carries a
 // list of pairs rather than a map and the order it carries is the
 // order it was built in.
+//
+// The spelling is the policy's: one pair per line, a table as its own
+// `[header]` block with its entries under it, an array of tables as
+// `[[header]]` blocks, and an inline table or an empty table between
+// braces — except under `TeditInlineStyle`, which writes every table
+// between braces.  A string is quoted the policy's way and every other
+// value is spelled by toml-nv's own writer.
 pub fn from_value(v: tomlnode.TomlValue,
                   p: teditfmt.TeditPolicy) -> Result<teditdoc.TeditDoc, tediterr.TeditError> []
-    todo("toml-edit-nv.teditconv.from_value")
+    let text = doc_text(v, p)!
+    var body = text
+    if p.ensure_trailing_newline and not str.ends_with(body, "\n")
+        body = body + "\n"
+    let parsed = teditdoc.parse(body)!
+    Ok(TeditDoc {
+        original: body,
+        items: parsed.items[:],
+        changes: [TeditSplice { at: 0, removed: str.len(body), inserted: body }] })
 
 // Write a value tree into a document, changing only what differs.
 //
@@ -106,9 +512,15 @@ pub fn from_value(v: tomlnode.TomlValue,
 // `prune` is the opposite policy, spelled as its own call below rather
 // than as a flag, because the two have completely different blast
 // radii and a caller should have to type which one it meant.
+//
+// A value whose SHAPE is not what the entry holds — a table where the
+// file has an integer — is `TeditWouldChangeShape` and not a rewrite:
+// no number of bytes makes `port = 8080` a table, and a call that
+// replaced the line would be a different edit than the one it was
+// asked for.
 pub fn apply_value(d: teditdoc.TeditDoc, path: Str, v: tomlnode.TomlValue,
                    p: teditfmt.TeditPolicy) -> Result<teditdoc.TeditDoc, tediterr.TeditError> []
-    todo("toml-edit-nv.teditconv.apply_value")
+    apply_at(d, path, v, p)
 
 // Write a value tree into a document and remove what the tree does not
 // carry.
@@ -119,7 +531,10 @@ pub fn apply_value(d: teditdoc.TeditDoc, path: Str, v: tomlnode.TomlValue,
 // half is about to go.
 pub fn replace_value(d: teditdoc.TeditDoc, path: Str, v: tomlnode.TomlValue,
                      p: teditfmt.TeditPolicy) -> Result<teditdoc.TeditDoc, tediterr.TeditError> []
-    todo("toml-edit-nv.teditconv.replace_value")
+    let d2 = apply_value(d, path, v, p)!
+    if not is_table(v)
+        return Ok(d2)
+    prune(d2, path, v, p)
 
 // A new value built from one node of toml-nv's tree.
 //
@@ -127,8 +542,12 @@ pub fn replace_value(d: teditdoc.TeditDoc, path: Str, v: tomlnode.TomlValue,
 // edit is one scalar and building a `TomlValue` around it to write it
 // back is ceremony.  A table or an array converts too, into the nested
 // `TeditNewValue` that renders inline.
+//
+// This call takes no policy, so its strings are quoted under
+// `teditfmt.defaults()`; `apply_value` and `from_value` are the two
+// that have a policy and spell theirs with it.
 pub fn new_value_of(v: tomlnode.TomlValue) -> tedititem.TeditNewValue []
-    todo("toml-edit-nv.teditconv.new_value_of")
+    value_under(v, teditfmt.defaults())
 
 // The paths at which a document and a value tree disagree.
 //
@@ -139,9 +558,23 @@ pub fn new_value_of(v: tomlnode.TomlValue) -> tedititem.TeditNewValue []
 // Order is the document's, then the tree's for paths the document does
 // not have — so a reader sees changes in file order and additions
 // after them.
+//
+// A path the document does not have at all is one difference and not
+// one per entry under it: the whole subtree is what would be written.
+// Arrays are the same kind of thing: an array is rewritten whole or
+// not at all, so it is either equal and absent from the list or
+// unequal and one path.
 pub fn value_diff(d: teditdoc.TeditDoc, path: Str,
                   v: tomlnode.TomlValue) -> Result<[Str], tediterr.TeditError> []
-    todo("toml-edit-nv.teditconv.value_diff")
+    let i = teditdoc.index_of(d, path)
+    if i < 0
+        if path == ""
+            // cov: skip — unreachable: index_of(d, "") is the root item 0, so an empty path cannot miss
+            return Err(tediterr.TeditNoSuchPath(path: path))
+        var one: [Str] = [path]
+        return Ok(one)
+    let have = value_of_index(d, path, i)!
+    Ok(diff_value(have, v, path))
 
 // Whether a document holds exactly the data a tree does.
 //
@@ -149,4 +582,12 @@ pub fn value_diff(d: teditdoc.TeditDoc, path: Str,
 // `to_value` then `from_value` then this is true, and the two
 // documents are different files.
 pub fn value_eq(d: teditdoc.TeditDoc, v: tomlnode.TomlValue) -> Bool []
-    todo("toml-edit-nv.teditconv.value_eq")
+    match value_diff(d, "", v)
+        Err(_) => false
+        Ok(ps) =>
+            if list.len(ps) > 0
+                return false
+            match value_of_index(d, "", 0)
+                // cov: skip — unreachable: the root item always exists, so reading it never fails
+                Err(_)   => false
+                Ok(have) => not has_extra(have, v)

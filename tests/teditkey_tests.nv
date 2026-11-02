@@ -1,9 +1,6 @@
 // teditkey_tests.nv — three spellings of one key, and the dot that is
 // not a separator.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: toml-edit-nv.<module>.<fn>`.
-//
 // THE ASSERTION THIS SUITE EXISTS FOR: `name`, `"name"` and `'name'`
 // are ONE key. A tool that compared the written bytes would add a
 // dependency that is already there, and a tool that normalised on the
@@ -13,6 +10,7 @@
 
 use std.test
 use std.list
+use std.str
 use teditkey
 
 @test
@@ -157,6 +155,117 @@ fn test_path_helpers_compare_segments_and_not_strings() [io]
 
     test.case("depth counts segments and not dots")
     test.assert(teditkey.path_depth("docs.pages.\"README.md\"") == 3)
+
+@test
+fn test_a_quoted_segment_decodes_its_escapes_and_keeps_the_style_it_was_written_in() [io]
+    test.case("every escape a basic key may carry, decoded to the byte it stands for")
+    match teditkey.path_segments("\"a\\nb\"")
+        Err(_) => test.assert(false)
+        Ok(ks) => test.assert(ks[0].name == "a\nb")
+    match teditkey.path_segments("\"a\\tb\"")
+        Err(_) => test.assert(false)
+        Ok(ks) => test.assert(ks[0].name == "a\tb")
+    match teditkey.path_segments("\"a\\rb\"")
+        Err(_) => test.assert(false)
+        Ok(ks) => test.assert(ks[0].name == "a\rb")
+    match teditkey.path_segments("\"a\\bb\"")
+        Err(_) => test.assert(false)
+        Ok(ks) => test.assert(ks[0].name == "a" + str.from_byte(8) + "b")
+    match teditkey.path_segments("\"a\\fb\"")
+        Err(_) => test.assert(false)
+        Ok(ks) => test.assert(ks[0].name == "a" + str.from_byte(12) + "b")
+    match teditkey.path_segments("\"a\\\"b\"")
+        Err(_) => test.assert(false)
+        Ok(ks) => test.assert(ks[0].name == "a\"b")
+    match teditkey.path_segments("\"a\\\\b\"")
+        Err(_) => test.assert(false)
+        Ok(ks) => test.assert(ks[0].name == "a\\b")
+    match teditkey.path_segments("\"\\u0041\"")
+        Err(_) => test.assert(false)
+        Ok(ks) => test.assert(ks[0].name == "A")
+    match teditkey.path_segments("\"\\U00000041\"")
+        Err(_) => test.assert(false)
+        Ok(ks) => test.assert(ks[0].name == "A")
+
+    test.case("an escape with no meaning, and a hex escape with a non-hex digit")
+    match teditkey.path_segments("\"a\\qb\"")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(teditkey.key_error_at(e) == 2)
+    match teditkey.path_segments("\"\\uZZZZ\"")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(teditkey.key_error_at(e) == 1)
+
+    test.case("a quoted segment remembers which quote opened it")
+    match teditkey.path_segments("\"bare\"")
+        Err(_) => test.assert(false)
+        Ok(ks) => test.assert(ks[0].style == TeditBasicKey)
+    match teditkey.path_segments("'a.b'")
+        Err(_) => test.assert(false)
+        Ok(ks) =>
+            test.assert(ks[0].style == TeditLiteralKey)
+            test.assert(ks[0].name == "a.b")
+
+    test.case("and a basic key is rendered with its escapes written back")
+    test.assert(teditkey.render(teditkey.key("a\"b", TeditBasicKey)) == "\"a\\\"b\"")
+    test.assert(teditkey.render(teditkey.key("a\\b", TeditBasicKey)) == "\"a\\\\b\"")
+    test.assert(teditkey.render(teditkey.key("a\nb", TeditBasicKey)) == "\"a\\nb\"")
+    test.assert(teditkey.render(teditkey.key("a\rb", TeditBasicKey)) == "\"a\\rb\"")
+    test.assert(teditkey.render(teditkey.key("a\tb", TeditBasicKey)) == "\"a\\tb\"")
+    test.assert(teditkey.render(teditkey.key("a" + str.from_byte(8) + "b", TeditBasicKey)) == "\"a\\bb\"")
+    test.assert(teditkey.render(teditkey.key("a" + str.from_byte(12) + "b", TeditBasicKey)) == "\"a\\fb\"")
+    test.assert(teditkey.render(teditkey.key(str.from_byte(1), TeditBasicKey)) == "\"\\u0001\"")
+
+@test
+fn test_each_refusal_says_what_broke_and_where() [io]
+    let errors = [TeditEmptySegment(at: 0),
+                  TeditUnclosedQuote(at: 3),
+                  TeditBadKeyEscape(at: 2, seq: "\\q"),
+                  TeditBadBareByte(at: 1, byte: 32),
+                  TeditTrailingText(at: 4)]
+    for e in errors
+        test.case("a refusal names its rule: " + e.message())
+        test.assert(str.len(teditkey.key_error_message(e)) > 0)
+        test.assert(teditkey.key_error_at(e) >= 0)
+        test.assert(e.message() == teditkey.key_error_message(e))
+
+    test.case("and the sentence names the payload rather than the scanner's state")
+    test.assert(TeditBadKeyEscape(at: 2, seq: "\\q").message() ==
+                "\\q is not an escape a key may carry")
+    test.assert(TeditBadBareByte(at: 1, byte: 32).message() ==
+                "byte 32 may not appear in a bare key")
+    test.assert(TeditUnclosedQuote(at: 3).message() == "a quoted key is never closed")
+    test.assert(TeditTrailingText(at: 4).message() == "there is text after a quoted key")
+    test.assert(TeditEmptySegment(at: 0).message() == "the path has an empty segment")
+
+@test
+fn test_the_path_helpers_still_answer_for_a_path_that_cannot_be_split() [io]
+    test.case("the empty prefix names an ancestor of everything")
+    test.assert(teditkey.path_starts_with("a.b", ""))
+
+    test.case("a longer prefix is not a prefix of a shorter path")
+    test.assert(not teditkey.path_starts_with("a", "a.b"))
+
+    test.case("when one side is not a path at all the two are compared whole")
+    test.assert(teditkey.path_starts_with("a b", "a b"))
+    test.assert(not teditkey.path_starts_with("a b", "a c"))
+    test.assert(not teditkey.path_starts_with("a", "a b"))
+
+    test.case("a path with no segments is depth zero, and one that cannot be split counts its dots")
+    test.assert(teditkey.path_depth("") == 0)
+    test.assert(teditkey.path_depth("a b.c") == 2)
+
+    test.case("parent of a path that cannot be split is cut at its last top-level dot")
+    test.assert(teditkey.parent_path("a b") == "")
+    test.assert(teditkey.parent_path("x..y") == "x.")
+    test.assert(teditkey.parent_path("\"a\".b..c") == "\"a\".b.")
+
+    test.case("and a quote that never closes leaves no top-level dot at all")
+    test.assert(teditkey.parent_path("\"a.b") == "")
+
+    test.case("the leaf of a path that cannot be split is spelled the narrowest way it can be")
+    test.assert(teditkey.last_key("").name == "")
+    test.assert(teditkey.render(teditkey.last_key("a b")) == "\"a b\"")
+    test.assert(teditkey.last_key("docs.pages.\"README.md\"").name == "README.md")
 
 @test
 fn test_the_empty_key_is_what_an_array_element_carries() [io]

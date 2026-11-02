@@ -1,7 +1,5 @@
 // teditfmt.nv — the policy for what the editor ADDS.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // AN EDITOR NEEDS A FORMATTER FOR EXACTLY ONE THING.  Everything that
 // was already in the document renders as the bytes it was written as,
 // so no policy applies to it: `tedititem.TeditSpan` is not something a
@@ -33,6 +31,193 @@
 // has no variant that sorts a table, deliberately: sorting is a whole-
 // file rewrite wearing an insert's clothes, and a caller who wants it
 // renders the keys themselves.
+//
+// A POLICY IS BUILT AND NOT MUTATED.  Every field of `TeditPolicy` is
+// immutable, so a caller who wants `defaults()` with one thing
+// different writes the literal it wants rather than patching a value
+// another caller may be sharing.
+
+use teditkey
+
+// ── Reading a line, for the inference ────────────────────────────────
+
+// What one line of a document says about its own style.  Private: the
+// shape of the reading is not part of the interface, and a caller has
+// no use for a half-counted line.
+struct TeditObs
+    // Offset of the first `=` outside a string, or -1.
+    eq: Int
+    // Offset of the first `#` outside a string, or -1.  A `#` inside a
+    // string is not a comment, which is the case this field exists to
+    // get right.
+    hash_at: Int
+    // Inline tables whose `{` is followed by a space, and those it is
+    // not.
+    brace_space: Int
+    brace_tight: Int
+    // `[` and `]` outside strings, for spotting an array that runs past
+    // the line.
+    opens: Int
+    closes: Int
+    // The quote byte the value starts with, or 0 when the value is not
+    // a string.
+    value_quote: Int
+    // The quote state at the END of the line: 0 outside, 1 in `"`, 2 in
+    // `'`, 3 in `"""`, 4 in `'''`.
+    state: Int
+
+// Whether a three-byte quote run starts at `i`.
+fn triple_at(line: Str, i: Int, c: Int) -> Bool
+    str.byte_at_or(line, i + 1, -1) == c and str.byte_at_or(line, i + 2, -1) == c
+
+// One byte of a line, read with the string state `q`: the offset to
+// continue at and the state to continue in.
+fn step(line: Str, i: Int, q: Int) -> (Int, Int)
+    let b = str.byte_at_or(line, i, -1)
+    if q == 0
+        if b == '"'
+            if triple_at(line, i, '"')
+                return (i + 3, 3)
+            return (i + 1, 1)
+        if b == '\''
+            if triple_at(line, i, '\'')
+                return (i + 3, 4)
+            return (i + 1, 2)
+        return (i + 1, 0)
+    if q == 1
+        if b == '\\'
+            return (i + 2, 1)
+        if b == '"'
+            return (i + 1, 0)
+        return (i + 1, 1)
+    if q == 2
+        if b == '\''
+            return (i + 1, 0)
+        return (i + 1, 2)
+    if q == 3
+        if b == '"' and triple_at(line, i, '"')
+            return (i + 3, 0)
+        return (i + 1, 3)
+    if b == '\'' and triple_at(line, i, '\'')
+        return (i + 3, 0)
+    (i + 1, 4)
+
+// Read one line, carrying the string state in and out.
+//
+// A line scanner and not a parser: what it needs is the first `=` and
+// the first `#` that are NOT inside a string, which is the one thing a
+// regular expression cannot do and the one thing that matters, since
+// `description = "colours like #ff8800"` is a line with no comment on
+// it.
+fn observe(line: Str, state: Int) -> TeditObs
+    var q = state
+    var i = 0
+    var eq = -1
+    var hash_at = -1
+    var brace_space = 0
+    var brace_tight = 0
+    var opens = 0
+    var closes = 0
+    var value_quote = 0
+    let n = str.len(line)
+    while i < n
+        let b = str.byte_at_or(line, i, -1)
+        match q
+            0 if b == '=' and eq < 0 =>
+                eq = i
+                value_quote = value_quote_at(line, i + 1)
+            0 if b == '#'            =>
+                hash_at = i
+            0 if b == '{'            =>
+                let nb = str.byte_at_or(line, i + 1, -1)
+                if nb == ' '
+                    brace_space = brace_space + 1
+                else if nb != '}' and nb >= 0
+                    brace_tight = brace_tight + 1
+            0 if b == '['            =>
+                opens = opens + 1
+            0 if b == ']'            =>
+                closes = closes + 1
+            _                        => ()
+        if hash_at >= 0
+            break
+        let st = step(line, i, q)
+        i = st.0
+        q = st.1
+    TeditObs {
+        eq: eq,
+        hash_at: hash_at,
+        brace_space: brace_space,
+        brace_tight: brace_tight,
+        opens: opens,
+        closes: closes,
+        value_quote: value_quote,
+        state: q }
+
+// The quote a value that begins after `at` is written with, or 0.
+fn value_quote_at(line: Str, at: Int) -> Int
+    var i = at
+    while i < str.len(line)
+        let b = str.byte_at_or(line, i, -1)
+        match b
+            32 | 9  =>
+                i = i + 1
+            34 | 39 =>
+                return b
+            _       =>
+                return 0
+    0
+
+// How many space and tab bytes a line begins with.
+fn leading_ws(line: Str) -> Int
+    var i = 0
+    while i < str.len(line)
+        let b = str.byte_at_or(line, i, -1)
+        if b == ' ' or b == '\t'
+            i = i + 1
+        else
+            return i
+    // cov: skip — unreachable: both callers pass a line that is non-empty after trimming
+    0
+
+// The offset of the last byte before `at` that is not a space or a tab,
+// or -1.
+fn last_non_space_before(line: Str, at: Int) -> Int
+    var i = at - 1
+    while i >= 0
+        let b = str.byte_at_or(line, i, -1)
+        if b == ' ' or b == '\t'
+            i = i - 1
+        else
+            return i
+    // cov: skip — unreachable: the caller asks only for a line whose first non-space byte is '#'
+    -1
+
+// The string a key list is ordered by: the decoded names, rendered
+// again, so `"a"` and `a` sort as the one key they are.  A key this
+// package's own reader refuses is ordered by its written bytes, which
+// is the whole of what a line scanner can say about it.
+fn sorted_text(text: Str) -> Str
+    match teditkey.path_segments(text)
+        Ok(ks) => teditkey.path_of_names(ks |> list.map(k => k.name))
+        Err(_) => text
+
+// Whether a list of key texts is byte-ascending by `sort_key`.
+fn ascending(keys: [Str]) -> Bool
+    var i = 1
+    while i < list.len(keys)
+        if sorted_text(keys[i - 1]) > sorted_text(keys[i])
+            return false
+        i = i + 1
+    true
+
+// `n` spaces.
+fn spaces(n: Int) -> Str
+    if n <= 0
+        return ""
+    str.repeat(" ", n)
+
+// ── What a policy is ─────────────────────────────────────────────────
 
 // Where a new entry lands in its table.
 //
@@ -125,10 +310,12 @@ pub struct TeditPolicy
 // document.
 //
 // One space around `=`, no indent, one blank line before a new table,
-// append, header tables, auto strings, no array wrapping, spaces
-// inside braces, a trailing newline, comments above.  Every one of
-// those is what `novo.toml` and the TOML specification's own examples
-// look like.
+// append, match-document table style, auto strings, no array wrapping,
+// spaces inside braces, a trailing newline, comments above.  Every one
+// of those is what `novo.toml` and the TOML specification's own
+// examples look like, except the table style, which follows the
+// document because a manifest with no tables must not grow a brace and
+// one whose tables are all headers must not either.
 //
 // ```novo
 // use teditfmt
@@ -137,7 +324,18 @@ pub struct TeditPolicy
 //     println("${teditfmt.defaults().space_around_eq}")
 // ```
 pub fn defaults() -> TeditPolicy []
-    todo("toml-edit-nv.teditfmt.defaults")
+    TeditPolicy {
+        space_around_eq: 1,
+        space_before_comment: 1,
+        indent: 0,
+        blank_lines_before_table: 1,
+        placement: TeditAppend,
+        table_style: TeditMatchDocument,
+        string_style: TeditAutoString,
+        wrap_arrays_over: -1,
+        space_in_braces: true,
+        ensure_trailing_newline: true,
+        comment_above: true }
 
 // The policy for editing a `novo.toml`.
 //
@@ -152,13 +350,37 @@ pub fn defaults() -> TeditPolicy []
 // that the toolchain and a third-party tool editing the same file
 // agree by construction.
 pub fn manifest_policy() -> TeditPolicy []
-    todo("toml-edit-nv.teditfmt.manifest_policy")
+    TeditPolicy {
+        space_around_eq: 1,
+        space_before_comment: 1,
+        indent: 0,
+        blank_lines_before_table: 1,
+        placement: TeditAppend,
+        table_style: TeditHeaderTable,
+        string_style: TeditAutoString,
+        wrap_arrays_over: -1,
+        space_in_braces: true,
+        ensure_trailing_newline: true,
+        comment_above: true }
 
 // The tightest legal spelling: no spaces anywhere they are optional.
 //
-// For a generated file nobody reads.
+// For a generated file nobody reads.  A comment follows its value with
+// no space at all, which TOML allows and a reader would rather not see
+// — which is the point of this policy.
 pub fn compact_policy() -> TeditPolicy []
-    todo("toml-edit-nv.teditfmt.compact_policy")
+    TeditPolicy {
+        space_around_eq: 0,
+        space_before_comment: 0,
+        indent: 0,
+        blank_lines_before_table: 0,
+        placement: TeditAppend,
+        table_style: TeditHeaderTable,
+        string_style: TeditBasicString,
+        wrap_arrays_over: -1,
+        space_in_braces: false,
+        ensure_trailing_newline: false,
+        comment_above: false }
 
 // Whether a policy would write a byte differently from another.
 //
@@ -167,9 +389,39 @@ pub fn compact_policy() -> TeditPolicy []
 // structs field by field is the kind of code that goes wrong when a
 // field is added.
 pub fn policy_eq(a: TeditPolicy, b: TeditPolicy) -> Bool []
-    todo("toml-edit-nv.teditfmt.policy_eq")
+    a.space_around_eq == b.space_around_eq
+        and a.space_before_comment == b.space_before_comment
+        and a.indent == b.indent
+        and a.blank_lines_before_table == b.blank_lines_before_table
+        and a.placement == b.placement
+        and a.table_style == b.table_style
+        and a.string_style == b.string_style
+        and a.wrap_arrays_over == b.wrap_arrays_over
+        and a.space_in_braces == b.space_in_braces
+        and a.ensure_trailing_newline == b.ensure_trailing_newline
+        and a.comment_above == b.comment_above
 
 // ── Reading a policy off a document ──────────────────────────────────
+
+// The array-wrap answer for a count of arrays that run past their line.
+fn wrap_choice(broken: Int) -> Int
+    if broken > 0
+        return 0
+    -1
+
+// Whether every non-empty group of a document's keys is ascending and
+// one of them holds three keys.
+fn sorted_groups(groups: [[Str]]) -> Bool
+    var seen = 0
+    var three = 0
+    for i in 0..list.len(groups)
+        if list.len(groups[i]) > 0
+            seen = seen + 1
+            if not ascending(groups[i])
+                return false
+            if list.len(groups[i]) >= 3
+                three = three + 1
+    seen > 0 and three > 0
 
 // What a document does, as a policy — so a new line looks like it
 // belongs.
@@ -185,10 +437,126 @@ pub fn policy_eq(a: TeditPolicy, b: TeditPolicy) -> Bool []
 // in byte-ascending key order and at least one has three keys — two
 // keys are in order half the time by accident.
 //
+// What is read is what a line scanner can read without a parse: the
+// spacing around `=`, the quote a value starts with, the indentation
+// under a header, the spacing inside inline braces, the shape of the
+// comments, the blank line before a header, and whether one array runs
+// past its line.  A document whose arrays wrap gets `0` — the tightest
+// break — because a file that breaks its arrays at all breaks any new
+// one rather than none.
+//
 // `source` is the document's own text; `teditdoc.policy_of` is the
 // call that already has it.
 pub fn infer(source: Str) -> TeditPolicy []
-    todo("toml-edit-nv.teditfmt.infer")
+    let lines = str.split_lines(source)
+    var state = 0
+    var spaced = 0
+    var tight = 0
+    var basic_vals = 0
+    var literal_vals = 0
+    var keys = 0
+    var indented = 0
+    var indent_width = 0
+    var comments = 0
+    var trailing = 0
+    var gap = -1
+    var brace_space = 0
+    var brace_tight = 0
+    var broken = 0
+    var depth = 0
+    var blanks = 0
+    var headers = 0
+    var headers_blank = 0
+    var groups: [[Str]] = []
+    var cur: [Str] = []
+    for i in 0..list.len(lines)
+        let raw = lines[i]
+        let line = str.trim(raw)
+        let obs = observe(line, state)
+        state = obs.state
+        let continuing = depth > 0
+        depth = depth + obs.opens - obs.closes
+        if depth < 0
+            depth = 0
+        if obs.opens > obs.closes
+            broken = broken + 1
+        brace_space = brace_space + obs.brace_space
+        brace_tight = brace_tight + obs.brace_tight
+        if not continuing
+            if str.len(line) == 0
+                blanks = blanks + 1
+            else if str.starts_with(line, "#")
+                comments = comments + 1
+                blanks = 0
+            else if str.starts_with(line, "[")
+                headers = headers + 1
+                if blanks > 0
+                    headers_blank = headers_blank + 1
+                list.push(groups, cur)
+                cur = []
+                blanks = 0
+            else
+                keys = keys + 1
+                blanks = 0
+                if obs.eq > 0
+                    let before = str.byte_at_or(line, obs.eq - 1, -1)
+                    let after = str.byte_at_or(line, obs.eq + 1, -1)
+                    if before == ' ' and after == ' '
+                        spaced = spaced + 1
+                    else if before != ' ' and after != ' '
+                        tight = tight + 1
+                    list.push(cur, str.trim(str.slice(line, 0, obs.eq)))
+                    if obs.value_quote == '"'
+                        basic_vals = basic_vals + 1
+                    if obs.value_quote == '\''
+                        literal_vals = literal_vals + 1
+                let lead = leading_ws(raw)
+                if lead > 0
+                    indented = indented + 1
+                    if lead > indent_width
+                        indent_width = lead
+                if obs.hash_at >= 0
+                    trailing = trailing + 1
+                    let g = obs.hash_at - last_non_space_before(line, obs.hash_at) - 1
+                    if gap < 0
+                        gap = g
+    list.push(groups, cur)
+    let sorted = sorted_groups(groups)
+    var place = TeditAppend
+    if sorted
+        place = TeditSorted
+    var eq_space = 1
+    if tight > spaced
+        eq_space = 0
+    var ind = 0
+    if indented > 0 and indented * 2 > keys
+        ind = indent_width
+    var blank_before = 1
+    if headers > 0 and headers_blank * 2 < headers
+        blank_before = 0
+    var in_braces = true
+    if brace_tight > brace_space
+        in_braces = false
+    var gap_spaces = 1
+    if gap >= 0
+        gap_spaces = gap
+    var strings = TeditAutoString
+    if literal_vals > basic_vals
+        strings = TeditLiteralString
+    if basic_vals > literal_vals
+        strings = TeditBasicString
+    TeditPolicy {
+        space_around_eq: eq_space,
+        space_before_comment: gap_spaces,
+        indent: ind,
+        blank_lines_before_table: blank_before,
+        placement: place,
+        table_style: TeditMatchDocument,
+        string_style: strings,
+        wrap_arrays_over: wrap_choice(broken),
+        space_in_braces: in_braces,
+        ensure_trailing_newline: true,
+        comment_above: comments >= trailing }
 
 // How confident `infer` is about one document, from 0 to 100.
 //
@@ -196,8 +564,64 @@ pub fn infer(source: Str) -> TeditPolicy []
 // showed a person a preview of its edit would like to know that before
 // it claims the edit matches the file's style.  Zero means every field
 // came from `defaults()`.
+//
+// The score is the sum of what was found and what was found is not
+// weighted by how much of it there was: four key-value pairs and four
+// hundred give the same confidence about the spacing between them,
+// because the answer stops changing after the first few.
 pub fn infer_confidence(source: Str) -> Int []
-    todo("toml-edit-nv.teditfmt.infer_confidence")
+    let lines = str.split_lines(source)
+    var state = 0
+    var depth = 0
+    var pairs = 0
+    var indented = 0
+    var comments = 0
+    var headers = 0
+    var braces = 0
+    var groups: [[Str]] = []
+    var cur: [Str] = []
+    for i in 0..list.len(lines)
+        let line = str.trim(lines[i])
+        let obs = observe(line, state)
+        state = obs.state
+        let continuing = depth > 0
+        depth = depth + obs.opens - obs.closes
+        if depth < 0
+            depth = 0
+        braces = braces + obs.brace_space + obs.brace_tight
+        if not continuing and str.len(line) > 0
+            if str.starts_with(line, "#")
+                comments = comments + 1
+            else if str.starts_with(line, "[")
+                headers = headers + 1
+                list.push(groups, cur)
+                cur = []
+            else
+                if leading_ws(lines[i]) > 0
+                    indented = indented + 1
+                if obs.eq > 0
+                    pairs = pairs + 1
+                    list.push(cur, str.trim(str.slice(line, 0, obs.eq)))
+                if obs.hash_at >= 0
+                    comments = comments + 1
+    list.push(groups, cur)
+    var score = 0
+    if pairs > 0
+        score = score + 30
+    if indented > 0
+        score = score + 15
+    if braces > 0
+        score = score + 10
+    if comments > 0
+        score = score + 10
+    if headers > 0
+        score = score + 10
+    if sorted_groups(groups)
+        score = score + 25
+    if score > 100
+        // cov: skip — unreachable: the six weights sum to exactly 100
+        return 100
+    score
 
 // ── Rendering under a policy ─────────────────────────────────────────
 //
@@ -205,6 +629,76 @@ pub fn infer_confidence(source: Str) -> Int []
 // public because a caller assembling a line by hand — a generator
 // writing a whole file rather than editing one — wants exactly these
 // and should not have to build a document to get them.
+
+// A name escaped for the inside of a basic string's quotes.
+fn escape_basic(name: Str) -> Str
+    var parts: [Str] = []
+    var run = 0
+    for i in 0..str.len(name)
+        let e = basic_escape_of(str.byte_at_or(name, i, -1))
+        if e != ""
+            list.push(parts, str.slice(name, run, i))
+            list.push(parts, e)
+            run = i + 1
+    list.push(parts, str.slice(name, run, str.len(name)))
+    str.join(parts, "")
+
+// The escape a byte needs inside a basic string, or `""` for none.
+fn basic_escape_of(b: Int) -> Str
+    if b == '"'
+        return "\\\""
+    if b == '\\'
+        return "\\\\"
+    if b == '\n'
+        // cov: skip — unreachable: string_style_for sends any newline-bearing value to the multiline style first
+        return "\\n"
+    if b == '\r'
+        return "\\r"
+    if b == '\t'
+        return "\\t"
+    if b == 8
+        return "\\b"
+    if b == 12
+        return "\\f"
+    if b < ' ' or b == 127
+        return "\\u${four_digits(b)}"
+    ""
+
+// A byte below 0x20 as four lowercase hex digits.
+fn four_digits(n: Int) -> Str
+    let hex = "0123456789abcdef"
+    let a = (n >> 12) & 15
+    let b = (n >> 8) & 15
+    let c = (n >> 4) & 15
+    let d = n & 15
+    "${str.slice(hex, a, a + 1)}${str.slice(hex, b, b + 1)}${str.slice(hex, c, c + 1)}${str.slice(hex, d, d + 1)}"
+
+// The body of a multi-line string: a backslash escaped, and a quote
+// escaped only where it could join a neighbour into the delimiter.
+fn escape_multiline(value: Str) -> Str
+    var parts: [Str] = []
+    var run = 0
+    let n = str.len(value)
+    for i in 0..n
+        let b = str.byte_at_or(value, i, -1)
+        var esc = ""
+        if b == '\\'
+            esc = "\\\\"
+        if b == '"' and quote_in_danger(value, i)
+            esc = "\\\""
+        if esc != ""
+            list.push(parts, str.slice(value, run, i))
+            list.push(parts, esc)
+            run = i + 1
+    list.push(parts, str.slice(value, run, n))
+    str.join(parts, "")
+
+// Whether the quote at `i` could be read as part of a three-quote
+// delimiter: it touches another quote, or it is the last byte.
+fn quote_in_danger(value: Str, i: Int) -> Bool
+    if i == str.len(value) - 1
+        return true
+    str.byte_at_or(value, i - 1, -1) == '"' or str.byte_at_or(value, i + 1, -1) == '"'
 
 // A string as it would be written under a policy: quotes, escapes and
 // all.
@@ -216,19 +710,39 @@ pub fn infer_confidence(source: Str) -> Int []
 //     println(teditfmt.quote_string("^0.0.3", teditfmt.defaults()))
 // ```
 pub fn quote_string(value: Str, p: TeditPolicy) -> Str []
-    todo("toml-edit-nv.teditfmt.quote_string")
+    match string_style_for(value, p)
+        TeditLiteralString   => "'" + value + "'"
+        TeditMultilineString => "\"\"\"\n" + escape_multiline(value) + "\"\"\""
+        TeditBasicString     => "\"" + escape_basic(value) + "\""
+        // cov: skip — unreachable: string_style_for resolves TeditAutoString before this match
+        TeditAutoString      => "\"" + escape_basic(value) + "\""
 
 // Which string style a policy would actually use for one value.
 //
 // `TeditAutoString` resolves here, so a caller can ask what it will
 // get without rendering.
+//
+// A value with a newline in it has one legal spelling and answers
+// `TeditMultilineString` whatever the policy says; a value with a
+// single quote in it cannot be written literally and answers
+// `TeditBasicString` even when `TeditLiteralString` was asked for.
+// Those two falls are why this answers a resolved style rather than
+// echoing the policy's field.
 pub fn string_style_for(value: Str, p: TeditPolicy) -> TeditStringStyle []
-    todo("toml-edit-nv.teditfmt.string_style_for")
+    if str.contains(value, "\n")
+        return TeditMultilineString
+    let wants_literal = p.string_style == TeditLiteralString
+    if p.string_style == TeditAutoString
+        if str.contains(value, "\\") and not str.contains(value, "'")
+            return TeditLiteralString
+    if wants_literal and not str.contains(value, "'")
+        return TeditLiteralString
+    TeditBasicString
 
 // The separator between a key and a value under a policy: the spaces,
 // the `=`, the spaces.
 pub fn eq_separator(p: TeditPolicy) -> Str []
-    todo("toml-edit-nv.teditfmt.eq_separator")
+    spaces(p.space_around_eq) + "=" + spaces(p.space_around_eq)
 
 // The indentation a new entry at a given depth carries.
 //
@@ -236,4 +750,6 @@ pub fn eq_separator(p: TeditPolicy) -> Str []
 // `[a.b]` is at depth 1 because there is one header above it, which is
 // what a document that indents actually indents by.
 pub fn indent_for(depth: Int, p: TeditPolicy) -> Str []
-    todo("toml-edit-nv.teditfmt.indent_for")
+    if depth <= 0 or p.indent <= 0
+        return ""
+    str.repeat(" ", depth * p.indent)

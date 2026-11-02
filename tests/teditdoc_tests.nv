@@ -1,9 +1,5 @@
 // teditdoc_tests.nv — the worked example, and the property it rests on.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: toml-edit-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THE ASSERTION THIS SUITE EXISTS FOR is the first one below: adding a
 // dependency to a manifest produces ONE splice. Everything else in this
 // file is a consequence of that or a case that would break it.
@@ -26,6 +22,12 @@ use teditkey
 // broken a naive editor: a comment above a key, a trailing comment, a
 // quoted key, a table after the one being edited, and an alignment the
 // author chose.
+// The document `text` parses to.  A fixture that does not parse is a defect in
+// the test, so it stops the run with the fixture named.
+fn parsed(text: Str) -> teditdoc.TeditDoc
+    let Ok(d) = teditdoc.parse(text) else core.panic.panic("the fixture does not parse")
+    d
+
 fn manifest() -> Str
     let lines = ["[package]",
                  "name        = \"demo\"",
@@ -43,7 +45,7 @@ fn manifest() -> Str
 
 @test
 fn test_adding_a_dependency_is_one_splice() [io]
-    let d = teditdoc.parse(manifest())!
+    let d = parsed(manifest())
 
     test.case("a freshly parsed document has changed nothing")
     test.assert(teditdoc.is_untouched(d))
@@ -79,7 +81,7 @@ fn test_adding_a_dependency_is_one_splice() [io]
 
 @test
 fn test_everything_the_edit_did_not_name_is_byte_identical() [io]
-    let d = teditdoc.parse(manifest())!
+    let d = parsed(manifest())
     let d2 = teditdoc.insert(d, "dependencies.toml-nv",
                              tedititem.string_value("^0.0.3"),
                              teditfmt.manifest_policy())!
@@ -107,7 +109,7 @@ fn test_everything_the_edit_did_not_name_is_byte_identical() [io]
 @test
 fn test_a_missing_dependencies_table_is_created_where_it_belongs() [io]
     let src = "[package]\nname = \"demo\"\n"
-    let d = teditdoc.parse(src)!
+    let d = parsed(src)
     let d2 = teditdoc.insert(d, "dependencies.toml-nv",
                               tedititem.string_value("^0.0.3"),
                               teditfmt.manifest_policy())!
@@ -125,7 +127,7 @@ fn test_a_missing_dependencies_table_is_created_where_it_belongs() [io]
 
 @test
 fn test_the_three_strict_edits_are_strict() [io]
-    let d = teditdoc.parse(manifest())!
+    let d = parsed(manifest())
 
     test.case("set on a path that does not exist is refused")
     match teditdoc.set(d, "dependencies.absent-nv",
@@ -155,7 +157,7 @@ fn test_the_three_strict_edits_are_strict() [io]
 
 @test
 fn test_set_rewrites_the_value_and_nothing_around_it() [io]
-    let d = teditdoc.parse(manifest())!
+    let d = parsed(manifest())
     let d2 = teditdoc.set(d, "package.version",
                           tedititem.string_value("0.2.0"),
                           teditfmt.manifest_policy())!
@@ -175,7 +177,7 @@ fn test_set_rewrites_the_value_and_nothing_around_it() [io]
 
 @test
 fn test_rename_moves_the_key_and_leaves_the_value_alone() [io]
-    let d = teditdoc.parse(manifest())!
+    let d = parsed(manifest())
     let d2 = teditdoc.rename(d, "dependencies.url-nv",
                              teditkey.key_auto("url2-nv"))!
     let out = teditdoc.render(d2)
@@ -191,7 +193,7 @@ fn test_rename_moves_the_key_and_leaves_the_value_alone() [io]
 
 @test
 fn test_remove_takes_the_comment_that_documented_the_key() [io]
-    let d = teditdoc.parse(manifest())!
+    let d = parsed(manifest())
     let d2 = teditdoc.remove(d, "package.novo")!
     let out = teditdoc.render(d2)
 
@@ -210,7 +212,7 @@ fn test_remove_takes_the_comment_that_documented_the_key() [io]
 
 @test
 fn test_positions_are_the_keys_and_are_one_based() [io]
-    let d = teditdoc.parse(manifest())!
+    let d = parsed(manifest())
 
     test.case("the first key of the file is line 2, column 1")
     let p = teditdoc.position_of(d, "package.name")
@@ -236,7 +238,7 @@ fn test_a_hash_inside_a_string_is_not_a_comment() [io]
     // The case a line-scanning editor gets wrong, and the reason a
     // manifest editor needs a parser rather than a regular expression.
     let src = "[package]\ndescription = \"colours like #ff8800\"\nname = \"demo\"\n"
-    let d = teditdoc.parse(src)!
+    let d = parsed(src)
 
     test.case("the description is one string, hash and all")
     test.assert(teditdoc.str_at(d, "package.description") == Some("colours like #ff8800"))
@@ -249,7 +251,7 @@ fn test_a_hash_inside_a_string_is_not_a_comment() [io]
 
 @test
 fn test_render_len_and_render_agree() [io]
-    let d = teditdoc.parse(manifest())!
+    let d = parsed(manifest())
     test.case("the length is answered without building the string")
     test.assert(teditdoc.render_len(d) == str.len(manifest()))
 
@@ -261,7 +263,7 @@ fn test_render_len_and_render_agree() [io]
 
 @test
 fn test_paths_and_keys_are_the_documents_own_order() [io]
-    let d = teditdoc.parse(manifest())!
+    let d = parsed(manifest())
 
     test.case("keys_of answers document order, not sorted order")
     let ks = teditdoc.keys_of(d, "package")
@@ -291,3 +293,127 @@ fn test_a_document_that_is_not_toml_is_refused_with_a_position() [io]
     match teditdoc.parse("[a]\nx = 1\n[b]\ny = 2\n[a]\nz = 3\n")
         Ok(_)  => test.assert(false)
         Err(_) => test.assert(true)
+
+// ── The parse surface ────────────────────────────────────────────────
+//
+// THREE DEFECTS OF THIS PACKAGE'S OWN FIRST DRAFT ARE PINNED HERE: a
+// dotted key refused when it added to a table another dotted key made, an
+// array of tables refused when its elements shared a key name (which is
+// every array of tables a manifest has ever held), and a table silently
+// turned into an array of tables, which left one document holding two
+// entries of one name.  The first two are valid TOML this package refused
+// and the third is invalid TOML it accepted; all three are tests now.
+
+// The message a document is refused with, or `""` when it parsed.
+fn refuse_message(text: Str) -> Str
+    match teditdoc.parse(text)
+        Ok(_)  => ""
+        Err(e) => e.message()
+
+@test
+fn test_a_dotted_key_may_add_to_a_table_another_dotted_key_made() [io]
+    test.case("`a.b = 1` and `a.c = 2` are one table with two keys")
+    let text = "a.b = 1\na.c = 2\n"
+    let d = parsed(text)
+    test.assert(teditdoc.render(d) == text)
+    test.assert(list.len(teditdoc.keys_of(d, "a")) == 2)
+    test.assert(teditdoc.int_at(d, "a.b") == Some(1))
+
+    test.case("three segments deep, and inside a table, and three additions")
+    test.assert(teditdoc.contains(parsed("a.b.c = 1\na.b.d = 2\n"), "a.b.d"))
+    let e = parsed("[a]\nb.c = 1\nb.d = 2\nb.e = 3\n")
+    test.assert(list.len(teditdoc.keys_of(e, "a.b")) == 3)
+
+    test.case("a leaf that really is repeated is still refused")
+    test.assert(str.contains(refuse_message("a.b = 1\na.b = 2\n"), "a.b is defined twice"))
+
+    test.case("a plain key against the table a dotted key made is a duplicate")
+    test.assert(str.contains(refuse_message("a.b = 1\na = 2\n"), "a is defined twice"))
+
+    test.case("and a dotted key under a value is refused for the reason it is wrong")
+    test.assert(refuse_message("a = 1\na.b = 2\n") == "the key a is already a value")
+
+@test
+fn test_an_array_of_tables_is_elements_that_share_their_key_names() [io]
+    test.case("the same key in two elements is not a duplicate")
+    let text = "[[bin]]\nname = \"x\"\nport = 1\n\n[[bin]]\nname = \"y\"\nport = 2\n"
+    let d = parsed(text)
+    test.assert(teditdoc.render(d) == text)
+    test.assert(teditdoc.str_at(d, "bin.name") == Some("x"))
+
+    test.case("nor is a dotted key or a sub-table header, in both elements")
+    test.assert(teditdoc.int_at(
+        parsed("[[bin]]\nopts.a = 1\n[[bin]]\nopts.a = 2\n"), "bin.opts.a") == Some(1))
+    test.assert(teditdoc.contains(
+        parsed("[[bin]]\n[bin.opts]\nx = 1\n[[bin]]\n[bin.opts]\nx = 2\n"), "bin.opts.x"))
+
+    test.case("a key repeated inside ONE element is still a duplicate")
+    test.assert(str.contains(refuse_message("[[bin]]\nname = \"x\"\nname = \"y\"\n"), "defined twice"))
+
+    test.case("a table cannot become an array of tables")
+    test.assert(refuse_message("[a.b]\nx = 1\n[[a]]\n") == "a is already a table")
+
+    test.case("nor a value, nor the array become a table")
+    test.assert(refuse_message("a = 1\n[[a]]\n") == "a is already a value")
+    test.assert(str.contains(refuse_message("[[a]]\n[a]\n"), "a is defined twice"))
+
+    test.case("and an array of tables may hold an element with nothing in it")
+    test.assert(teditdoc.contains(parsed("[[a]]\n[[a]]\nx = 1\n"), "a"))
+
+@test
+fn test_a_file_is_read_as_written_however_it_ends() [io]
+    test.case("a last line with no newline is a file and not an error")
+    let d = parsed("a = 1")
+    test.assert(teditdoc.render(d) == "a = 1")
+    test.assert(teditdoc.int_at(d, "a") == Some(1))
+
+    test.case("a trailing blank line survives a parse and a render")
+    test.assert(teditdoc.render(parsed("a = 1\n\n")) == "a = 1\n\n")
+
+    test.case("a comment with nothing after it is the whole of a file")
+    test.assert(teditdoc.render(parsed("# tail")) == "# tail")
+
+    test.case("a table a header implied may be reopened by its own header")
+    test.assert(teditdoc.int_at(parsed("[a.b]\nx = 1\n[a]\ny = 2\n"), "a.y") == Some(2))
+
+    test.case("every datetime spelling, an array of arrays, a comment inside an array")
+    let t = "od = 1979-05-27T07:32:00Z\nldt = 1979-05-27T07:32:00\nld = 1979-05-27\nlt = 07:32:00\n"
+    test.assert(teditdoc.contains(parsed(t), "lt"))
+    test.assert(teditdoc.contains(parsed("n = [[1], [2]]\n"), "n"))
+    test.assert(teditdoc.contains(parsed("n = [ 1, # c\n 2 ]\n"), "n"))
+
+    test.case("and a backslash inside a triple-quoted string is a byte, not an escape")
+    test.assert(teditdoc.contains(parsed("a = \"\"\"\nback\\slash\n\"\"\"\n"), "a"))
+
+@test
+fn test_the_documents_that_are_wrong_are_refused_with_the_reason() [io]
+    test.case("a key with no `=` after it")
+    test.assert(refuse_message("novalue\n") == "expected `=` after the key")
+
+    test.case("a key with no value: at the end of the line, and before a comment")
+    test.assert(refuse_message("a =\n") == "the key has no value")
+    test.assert(refuse_message("a = # comment\n") == "the key has no value")
+
+    test.case("a byte a bare key may not hold")
+    test.assert(refuse_message("a b = 1\n") == "byte 32 may not appear in a bare key")
+
+    test.case("an array and a triple-quoted string that never close")
+    test.assert(refuse_message("n = [ 1, 2\n") == "the value is never closed")
+    test.assert(refuse_message("a = \"\"\"\nnever\n") == "the value is never closed")
+
+    test.case("a table header that never closes")
+    test.assert(refuse_message("[a\n") == "the table header is never closed")
+
+@test
+fn test_two_leniencies_of_the_parser_are_pinned_where_the_crossing_refuses() [io]
+    test.case("an inline table with an empty member parses and renders as written")
+    let d = parsed("d = { a = }\n")
+    test.assert(teditdoc.render(d) == "d = { a = }\n")
+    test.assert(list.len(teditdoc.keys_of(d, "d")) == 1)
+
+    test.case("a date the calendar does not have parses and renders as written")
+    let e = parsed("t = 2021-02-30\n")
+    test.assert(teditdoc.render(e) == "t = 2021-02-30\n")
+
+    test.case("and a date joined to a time by a colon reads as the date-time it spells")
+    test.assert(teditdoc.contains(parsed("t = 1979-05-27:07:32\n"), "t"))

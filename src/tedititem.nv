@@ -2,8 +2,6 @@
 // either bytes that were already there or bytes this editor made, and
 // the type says which.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE ONE IDEA.  `TeditRaw` has two variants and no third:
 //
 //     TeditSpan(start, end)   bytes [start, end) of the original text
@@ -60,7 +58,401 @@
 // `toml_edit`'s `Formatted<T>` is the same arrangement and for the
 // same reason.
 
+use teditfmt
 use teditkey
+
+// ── The private helpers ──────────────────────────────────────────────
+//
+// Every reader in this module goes through `raw_text` first, so a raw
+// that is a span and a raw that is made text decode by one path and
+// an item this package produced reads back exactly like one it parsed.
+
+// The bytes of a span, clamped to the text it indexes.
+//
+// A span outside its source is a bug in the caller and answers the
+// bytes that are there rather than a panic: a tool holding a stale
+// document should render something a person can look at.
+fn span_text(source: Str, start: Int, end: Int) -> Str
+    let n = str.len(source)
+    var lo = start
+    var hi = end
+    if lo < 0
+        lo = 0
+    if hi > n
+        hi = n
+    if hi <= lo
+        return ""
+    str.slice(source, lo, hi)
+
+// The length of a span, clamped the same way.
+fn span_len(source: Str, start: Int, end: Int) -> Int
+    str.len(span_text(source, start, end))
+
+// The lines of a run of text that are comments, `#` stripped and
+// trimmed.
+fn comment_lines_of(text: Str) -> [Str]
+    var out: [Str] = []
+    let lines = str.split_lines(text)
+    for i in 0..list.len(lines)
+        let line = str.trim(lines[i])
+        if str.starts_with(line, "#")
+            list.push(out, str.trim(str.slice(line, 1, str.len(line))))
+    out
+
+// The one trailing comment in a run of text, or the empty string.
+//
+// The run is what follows a value on its own line, so a `#` inside a
+// quoted string is behind this and cannot be mistaken for a comment.
+fn comment_of(text: Str) -> Str
+    match str.index(text, "#")
+        None    => ""
+        Some(i) => str.trim(str.slice(text, i + 1, str.len(text)))
+
+// The digits of `text` from `at` in `base`, underscores between two
+// digits, or `None` when a byte is not one.
+fn digits_of(text: Str, at: Int, base: Int, acc: Int) -> ?Int
+    var value = acc
+    var i = at
+    var last_was_digit = false
+    while i < str.len(text)
+        let b = str.byte_at_or(text, i, -1)
+        if b == '_'
+            if not last_was_digit or i + 1 >= str.len(text)
+                return None
+            last_was_digit = false
+            i = i + 1
+        else
+            let d = digit_value(b, base)
+            if d < 0
+                return None
+            value = value * base + d
+            last_was_digit = true
+            i = i + 1
+    if not last_was_digit
+        // cov: skip — unreachable: the caller checks the text is non-empty, and a trailing underscore leaves earlier
+        return None
+    Some(value)
+
+// The value of one digit in `base`, or -1.
+fn digit_value(b: Int, base: Int) -> Int
+    var d = -1
+    match b
+        48..=57  =>
+            d = b - '0'
+        97..=122 =>
+            d = b - 'a' + 10
+        65..=90  =>
+            d = b - 'A' + 10
+        _        => ()
+    if d >= base
+        return -1
+    d
+
+// The integer a TOML integer literal stands for, or `None`.
+//
+// The four bases and the sign TOML puts in front of any of them, and
+// underscores only between two digits — which is the rule the
+// specification states and the reason `4_2` is 42 and `_42` is not a
+// number.
+fn decode_int_literal(text: Str) -> ?Int
+    if str.len(text) == 0
+        // cov: skip — unreachable: the value text of a parsed item is never empty
+        return None
+    var sign = 1
+    var at = 0
+    let first = str.byte_at_or(text, 0, -1)
+    if first == '-'
+        sign = -1
+        at = 1
+    else if first == '+'
+        at = 1
+    var base = 10
+    if str.len(text) - at > 1 and str.byte_at_or(text, at, -1) == '0'
+        let c = str.byte_at_or(text, at + 1, -1)
+        match c
+            120 =>
+                base = 16
+                at = at + 2
+            111 =>
+                base = 8
+                at = at + 2
+            98  =>
+                base = 2
+                at = at + 2
+            _   => ()
+    if at >= str.len(text)
+        return None
+    match digits_of(text, at, base, 0)
+        None    => None
+        Some(v) => Some(sign * v)
+
+// The float a TOML float literal stands for, or `None`.
+//
+// `inf` and `nan` are floats in TOML and are not what a decimal
+// parser reads, so they are answered here rather than passed on.  A
+// literal with no `.` and no exponent is an INTEGER in TOML, and is
+// refused rather than quietly read as a float — which is what keeps
+// `float_value(1.0)` from writing a `1` the next reader calls an
+// integer.
+fn decode_float_literal(text: Str) -> ?Float
+    let plain = without_underscores(text)
+    if plain == ""
+        return None
+    let infinite = 1.0 / 0.0
+    if plain == "inf" or plain == "+inf"
+        return Some(infinite)
+    if plain == "-inf"
+        return Some(0.0 - infinite)
+    if plain == "nan" or plain == "+nan" or plain == "-nan"
+        return Some(infinite - infinite)
+    if not is_float_spelling(plain)
+        return None
+    str.to_float(plain)
+
+// Whether a text is spelled as a float rather than as an integer.
+fn is_float_spelling(plain: Str) -> Bool
+    str.contains(plain, ".") or str.contains(plain, "e") or str.contains(plain, "E")
+
+// `text` with its underscores removed, or the empty string when one is
+// not between two digits.
+fn without_underscores(text: Str) -> Str
+    var parts: [Str] = []
+    var run = 0
+    var last_was_digit = false
+    for i in 0..str.len(text)
+        let b = str.byte_at_or(text, i, -1)
+        if b == '_'
+            if not last_was_digit or not digit_byte_at(text, i + 1)
+                return ""
+            list.push(parts, str.slice(text, run, i))
+            run = i + 1
+            last_was_digit = false
+        else
+            last_was_digit = b >= '0' and b <= '9'
+    list.push(parts, str.slice(text, run, str.len(text)))
+    str.join(parts, "")
+
+// Whether the byte at `at` is a decimal digit.
+fn digit_byte_at(text: Str, at: Int) -> Bool
+    if at >= str.len(text)
+        // cov: skip — defensive: the byte after an underscore at the very end of a float's text
+        return false
+    let b = str.byte_at_or(text, at, -1)
+    b >= '0' and b <= '9'
+
+// The integer `n` written in one of TOML's four bases.
+fn int_in_base(n: Int, base: Int) -> Str
+    if base != 2 and base != 8 and base != 16
+        return str.from_int(n)
+    var mark = "0x"
+    if base == 2
+        mark = "0b"
+    if base == 8
+        mark = "0o"
+    if n < 0
+        return "-" + mark + digits_in(0 - n, base)
+    mark + digits_in(n, base)
+
+// The digits of a non-negative integer in `base`, lowercase.
+fn digits_in(n: Int, base: Int) -> Str
+    if n == 0
+        return "0"
+    let alphabet = "0123456789abcdef"
+    var out: [Str] = []
+    var v = n
+    while v > 0
+        let d = v % base
+        list.push(out, str.slice(alphabet, d, d + 1))
+        v = v / base
+    var rev: [Str] = []
+    var i = list.len(out)
+    while i > 0
+        i = i - 1
+        list.push(rev, out[i])
+    str.join(rev, "")
+
+// A float spelled so that TOML reads it back as a float.
+//
+// `str.from_float(1.0)` is `1`, which TOML reads as an integer, so a
+// whole number gets a `.0`.  `inf` and `nan` are spelled TOML's way
+// rather than the host's.
+fn float_repr(f: Float) -> Str
+    let infinite = 1.0 / 0.0
+    if f != f
+        return "nan"
+    if f == infinite
+        return "inf"
+    if f == 0.0 - infinite
+        return "-inf"
+    let text = str.from_float(f)
+    if is_float_spelling(text)
+        return text
+    text + ".0"
+
+// The string a TOML string literal stands for, or `None`.
+//
+// All four spellings: basic, literal, and both multi-line forms.  A
+// value that is not a string at all — a number, a date, a brace —
+// answers `None` rather than its own bytes, which is what makes
+// `str_of` on an integer `None`.
+fn decode_str_literal(text: Str) -> ?Str
+    let n = str.len(text)
+    if n < 2
+        return None
+    let q = str.byte_at_or(text, 0, -1)
+    if q != '"' and q != '\''
+        return None
+    if n >= 6 and str.byte_at_or(text, 1, -1) == q and str.byte_at_or(text, 2, -1) == q
+        if str.byte_at_or(text, n - 1, -1) == q and str.byte_at_or(text, n - 2, -1) == q and str.byte_at_or(text, n - 3, -1) == q
+            var body = str.slice(text, 3, n - 3)
+            if str.starts_with(body, "\n")
+                body = str.slice(body, 1, str.len(body))
+            if q == '\''
+                return Some(body)
+            return decode_escapes(body)
+        return None
+    if str.byte_at_or(text, n - 1, -1) != q
+        return None
+    let body = str.slice(text, 1, n - 1)
+    if q == '\''
+        return Some(body)
+    decode_escapes(body)
+
+// A basic string's body with its escapes resolved, or `None` on an
+// escape TOML does not have.
+fn decode_escapes(body: Str) -> ?Str
+    var parts: [Str] = []
+    var run = 0
+    var i = 0
+    let n = str.len(body)
+    while i < n
+        let b = str.byte_at_or(body, i, -1)
+        if b != '\\'
+            i = i + 1
+        else
+            let step = escape_at(body, i)
+            match step
+                None     =>
+                    return None
+                Some(pr) =>
+                    list.push(parts, str.slice(body, run, i))
+                    list.push(parts, pr.0)
+                    i = pr.1
+                    run = i
+    list.push(parts, str.slice(body, run, n))
+    Some(str.join(parts, ""))
+
+// The bytes the escape at `at` stands for, and the offset past them.
+//
+// A backslash at the end of a line swallows the whitespace that
+// follows it, which is TOML's line-continuation rule for a multi-line
+// basic string and the reason this answers an offset that can jump
+// several bytes.
+fn escape_at(body: Str, at: Int) -> ?(Str, Int)
+    let c = str.byte_at_or(body, at + 1, -1)
+    if c == 'n'
+        return Some(("\n", at + 2))
+    if c == 't'
+        return Some(("\t", at + 2))
+    if c == 'r'
+        return Some(("\r", at + 2))
+    if c == 'b'
+        return Some(("\b", at + 2))
+    if c == 'f'
+        return Some(("\f", at + 2))
+    if c == '"' or c == '\\'
+        return Some((str.from_byte(c), at + 2))
+    if c == 'u'
+        return hex_scalar(body, at, 4)
+    if c == 'U'
+        return hex_scalar(body, at, 8)
+    if is_line_space(c)
+        var i = at + 1
+        while i < str.len(body) and is_line_space(str.byte_at_or(body, i, -1))
+            i = i + 1
+        return Some(("", i))
+    None
+
+// Whether a byte is whitespace a line continuation swallows.
+fn is_line_space(b: Int) -> Bool
+    b == ' ' or b == '\t' or b == '\n' or b == '\r'
+
+// The scalar value of `\uXXXX` or `\UXXXXXXXX`, and the offset past it.
+fn hex_scalar(body: Str, at: Int, digits: Int) -> ?(Str, Int)
+    var value = 0
+    var i = at + 2
+    for _ in 0..digits
+        let d = hex_value(str.byte_at_or(body, i, -1))
+        if d < 0
+            return None
+        value = value * 16 + d
+        i = i + 1
+    Some((str.from_char(value), i))
+
+// The value of one hex digit, or -1.
+fn hex_value(b: Int) -> Int
+    if b >= '0' and b <= '9'
+        return b - '0'
+    if b >= 'a' and b <= 'f'
+        return b - 'a' + 10
+    if b >= 'A' and b <= 'F'
+        return b - 'A' + 10
+    -1
+
+// Whether a text is spelled as one of TOML's four date-time kinds.
+//
+// A shape check and not a calendar: the digits are in the places the
+// specification puts them and the separators are the ones it allows.
+// A caller that wants a real date reads the value out with
+// `teditconv.to_value`, which goes through toml-nv and its calendar.
+fn looks_like_datetime(text: Str, kind: TeditValueKind) -> Bool
+    var digits = 0
+    var dashes = 0
+    var colons = 0
+    var dots = 0
+    var t_seen = false
+    var z_seen = false
+    var offset_sign = false
+    for i in 0..str.len(text)
+        let b = str.byte_at_or(text, i, -1)
+        match b
+            48..=57     =>
+                digits = digits + 1
+            45          =>
+                if t_seen
+                    offset_sign = true
+                else
+                    dashes = dashes + 1
+            58          =>
+                colons = colons + 1
+            46          =>
+                dots = dots + 1
+            84 | 116    =>
+                if t_seen
+                    return false
+                t_seen = true
+            90 | 122    =>
+                z_seen = true
+            43 if i > 0 =>
+                offset_sign = true
+            _           =>
+                return false
+    if kind == TeditLocalTime
+        return digits >= 3 and colons >= 2 and dashes == 0 and not offset_sign
+    if kind == TeditLocalDate
+        return digits >= 8 and dashes >= 2 and colons == 0 and not t_seen and dots == 0
+    if kind == TeditLocalDateTime
+        return digits >= 8 and dashes >= 2 and t_seen and not z_seen and not offset_sign
+    digits >= 8 and dashes >= 2 and t_seen and (z_seen or offset_sign)
+
+// Whether every value of a composite is itself well spelled.
+fn all_values_ok(items: [TeditNewValue]) -> Bool
+    for v in items
+        if not new_value_ok(v)
+            return false
+    true
+
+// ── The item model ───────────────────────────────────────────────────
 
 // Where a piece of a rendered document came from.
 //
@@ -117,9 +509,11 @@ pub struct TeditDecor
 
 // What kind of thing an item is.
 //
-// A reader dispatches on this before asking for a payload, so the four
-// accessors below (`value_of`, `table_of`, `array_of`, `pairs_of`) each
-// have one kind they answer for and `None` for the rest.
+// A reader dispatches on this before asking for a payload: `kind` says
+// whether the item holds a value, a header, a brace or nothing at all,
+// and the accessors that read a value — `kind_of`, `str_of`, `int_of`,
+// `float_of`, `bool_of`, `repr_of` — each answer for the value kinds
+// and `None` for the rest.
 pub enum TeditItemKind
     // A key with a value: `port = 8080`.
     TeditKeyValue
@@ -137,10 +531,10 @@ pub enum TeditItemKind
 
 // What kind of value a scalar or container is, under TOML's own names.
 //
-// `TeditValueKind` and `tomlnode.TomlType` answer the same question
+// `TeditValueKind` and toml-nv's `TomlType` answer the same question
 // about the same data and are deliberately two types: this one
-// distinguishes the two table SPELLINGS, which toml-nv's correctly does
-// not, because to a value tree they are the same table.
+// distinguishes the two table SPELLINGS, which toml-nv's correctly
+// does not, because to a value tree they are the same table.
 pub enum TeditValueKind
     TeditStr
     TeditInt
@@ -217,14 +611,18 @@ pub struct TeditNewValue
 //     println(tedititem.raw_text(r, "port = 8080"))
 // ```
 pub fn raw_text(r: TeditRaw, source: Str) -> Str []
-    todo("toml-edit-nv.tedititem.raw_text")
+    match r
+        TeditSpan(start, end) => span_text(source, start, end)
+        TeditMade(text)       => text
 
 // How many bytes a raw renders to.
 //
 // Answers without building the string, so sizing a buffer for
 // `teditdoc.render_into` costs a walk and no allocation.
 pub fn raw_len(r: TeditRaw, source: Str) -> Int []
-    todo("toml-edit-nv.tedititem.raw_len")
+    match r
+        TeditSpan(start, end) => span_len(source, start, end)
+        TeditMade(text)       => str.len(text)
 
 // Whether a raw is bytes of the original or bytes this package made.
 //
@@ -232,7 +630,9 @@ pub fn raw_len(r: TeditRaw, source: Str) -> Int []
 // raw answers `TeditOriginal` is byte-identical to its input, and one
 // with three `TeditProduced` raws changed exactly three runs.
 pub fn origin_of(r: TeditRaw) -> TeditOrigin []
-    todo("toml-edit-nv.tedititem.origin_of")
+    match r
+        TeditSpan(_, _) => TeditOriginal
+        TeditMade(_)    => TeditProduced
 
 // Whether a raw stands for no bytes at all.
 //
@@ -241,20 +641,20 @@ pub fn origin_of(r: TeditRaw) -> TeditOrigin []
 // came from — so this is a question about LENGTH and `origin_of` is
 // the question about provenance.
 pub fn raw_empty(r: TeditRaw, source: Str) -> Bool []
-    todo("toml-edit-nv.tedititem.raw_empty")
+    raw_len(r, source) == 0
 
 // A raw for text this package made.
 //
 // Every constructor below routes through this one, so there is a single
 // place where produced bytes enter a document.
 pub fn made(text: Str) -> TeditRaw []
-    todo("toml-edit-nv.tedititem.made")
+    TeditMade(text)
 
 // ── Reading an item ──────────────────────────────────────────────────
 
 // The decor around an item.
 pub fn decor_of(it: TeditItem) -> TeditDecor []
-    todo("toml-edit-nv.tedititem.decor_of")
+    it.decor
 
 // An item with different decor, and everything else untouched.
 //
@@ -262,14 +662,20 @@ pub fn decor_of(it: TeditItem) -> TeditDecor []
 // without touching the value — which is the edit a formatter makes and
 // the edit `set` must not make.
 pub fn with_decor(it: TeditItem, d: TeditDecor) -> TeditItem []
-    todo("toml-edit-nv.tedititem.with_decor")
+    TeditItem {
+        kind: it.kind,
+        key: it.key,
+        decor: d,
+        repr: it.repr,
+        value_kind: it.value_kind,
+        children: it.children }
 
 // A decor of no bytes at all, on both sides.
 //
 // What an item inserted into an empty document starts with before a
 // policy is applied to it.
 pub fn empty_decor() -> TeditDecor []
-    todo("toml-edit-nv.tedititem.empty_decor")
+    TeditDecor { prefix: TeditSpan(start: 0, end: 0), suffix: TeditSpan(start: 0, end: 0) }
 
 // The comment carried in a decor's prefix, without its `#` and without
 // the newline, or the empty string when there is none.
@@ -279,22 +685,22 @@ pub fn empty_decor() -> TeditDecor []
 // showing a key's documentation wants.  `prefix_comment_lines` is the
 // same thing unjoined.
 pub fn prefix_comment(d: TeditDecor, source: Str) -> Str []
-    todo("toml-edit-nv.tedititem.prefix_comment")
+    str.join(prefix_comment_lines(d, source), "\n")
 
 // Each comment line in a decor's prefix, in order, `#` stripped.
 pub fn prefix_comment_lines(d: TeditDecor, source: Str) -> [Str] []
-    todo("toml-edit-nv.tedititem.prefix_comment_lines")
+    comment_lines_of(raw_text(d.prefix, source))
 
 // The trailing comment on an item's own line, `#` stripped, or the
 // empty string when there is none.
 pub fn suffix_comment(d: TeditDecor, source: Str) -> Str []
-    todo("toml-edit-nv.tedititem.suffix_comment")
+    comment_of(raw_text(d.suffix, source))
 
 // ── Reading a value ──────────────────────────────────────────────────
 
 // What kind of value an item holds.
 pub fn kind_of(it: TeditItem) -> TeditValueKind []
-    todo("toml-edit-nv.tedititem.kind_of")
+    it.value_kind
 
 // TOML's own name for a value kind: `string`, `integer`, `float`,
 // `boolean`, `offset date-time`, `local date-time`, `local date`,
@@ -303,17 +709,30 @@ pub fn kind_of(it: TeditItem) -> TeditValueKind []
 // The spelling the specification uses, so a diagnostic that names a
 // type names the one a reader will find in it.
 pub fn kind_name(k: TeditValueKind) -> Str []
-    todo("toml-edit-nv.tedititem.kind_name")
+    match k
+        TeditStr              => "string"
+        TeditInt              => "integer"
+        TeditFloat            => "float"
+        TeditBool             => "boolean"
+        TeditOffsetDateTime   => "offset date-time"
+        TeditLocalDateTime    => "local date-time"
+        TeditLocalDate        => "local date"
+        TeditLocalTime        => "local time"
+        TeditArray            => "array"
+        TeditInlineTableValue => "table"
 
 // The decoded string of a string item, escapes resolved, or `None`
 // when the item is not a string.
 //
-// DECODED, which is the whole difference between this and `repr`.
-// `path = "C:\\tmp"` reads back as `C:\tmp` here and as `"C:\\tmp"`
-// from `repr_of`, and a caller writing the value into another file
-// wants the first while a caller rendering wants the second.
+// DECODED, which is the whole difference between this and `repr`.  An
+// item written `path = "C:\\tmp"` reads back as `C:\tmp` here and as
+// `"C:\\tmp"` from `repr_of`, and a caller writing the value into
+// another file wants the first while a caller rendering wants the
+// second.
 pub fn str_of(it: TeditItem, source: Str) -> ?Str []
-    todo("toml-edit-nv.tedititem.str_of")
+    if it.value_kind != TeditStr
+        return None
+    decode_str_literal(raw_text(it.repr, source))
 
 // The value of an integer item, or `None` when the item is not one.
 //
@@ -321,24 +740,36 @@ pub fn str_of(it: TeditItem, source: Str) -> ?Str []
 // `0x2A`, `0o52`, `0b101010` and `4_2` all answer 42 — and all four
 // render back as themselves.
 pub fn int_of(it: TeditItem, source: Str) -> ?Int []
-    todo("toml-edit-nv.tedititem.int_of")
+    if it.value_kind != TeditInt
+        return None
+    decode_int_literal(raw_text(it.repr, source))
 
 // The value of a float item, or `None` when the item is not one.
 //
 // `inf`, `-inf` and `nan` are floats in TOML and are answered as such.
 pub fn float_of(it: TeditItem, source: Str) -> ?Float []
-    todo("toml-edit-nv.tedititem.float_of")
+    if it.value_kind != TeditFloat
+        return None
+    decode_float_literal(raw_text(it.repr, source))
 
 // The value of a boolean item, or `None` when the item is not one.
 pub fn bool_of(it: TeditItem, source: Str) -> ?Bool []
-    todo("toml-edit-nv.tedititem.bool_of")
+    if it.value_kind != TeditBool
+        return None
+    let text = raw_text(it.repr, source)
+    if text == "true"
+        return Some(true)
+    if text == "false"
+        return Some(false)
+    // cov: skip — defensive: the reader is asked only for a value classified as a boolean
+    None
 
 // The bytes an item's value was written as, verbatim.
 //
 // The other half of the pair with `str_of` and friends: this is what
 // renders, that is what the value means.
 pub fn repr_of(it: TeditItem, source: Str) -> Str []
-    todo("toml-edit-nv.tedititem.repr_of")
+    raw_text(it.repr, source)
 
 // Whether an item's value is still the bytes it was parsed from.
 //
@@ -346,7 +777,7 @@ pub fn repr_of(it: TeditItem, source: Str) -> Str []
 // freshly parsed document — so a caller can ask which entries a run of
 // edits actually moved without diffing text.
 pub fn value_untouched(it: TeditItem) -> Bool []
-    todo("toml-edit-nv.tedititem.value_untouched")
+    origin_of(it.repr) == TeditOriginal
 
 // ── Building a new value ─────────────────────────────────────────────
 //
@@ -359,7 +790,7 @@ pub fn value_untouched(it: TeditItem) -> Bool []
 //
 // The escaping is the policy's and not this call's, because a document
 // written with literal strings should keep getting them — see
-// `teditfmt.TeditStringStyle`.
+// teditfmt's `TeditStringStyle`.
 //
 // ```novo
 // use tedititem
@@ -369,18 +800,30 @@ pub fn value_untouched(it: TeditItem) -> Bool []
 //     println(v.repr)
 // ```
 pub fn string_value(text: Str) -> TeditNewValue []
-    todo("toml-edit-nv.tedititem.string_value")
+    TeditNewValue {
+        kind: TeditStr,
+        repr: teditfmt.quote_string(text, teditfmt.defaults()),
+        items: [],
+        keys: [] }
 
 // An integer value, in decimal.
 pub fn int_value(n: Int) -> TeditNewValue []
-    todo("toml-edit-nv.tedititem.int_value")
+    TeditNewValue {
+        kind: TeditInt,
+        repr: str.from_int(n),
+        items: [],
+        keys: [] }
 
 // An integer value written in a base: 2, 8, 10 or 16.
 //
 // Any other base is decimal, because TOML has four and inventing a
 // fifth would produce a file no parser reads.
 pub fn int_value_base(n: Int, base: Int) -> TeditNewValue []
-    todo("toml-edit-nv.tedititem.int_value_base")
+    TeditNewValue {
+        kind: TeditInt,
+        repr: int_in_base(n, base),
+        items: [],
+        keys: [] }
 
 // A float value.
 //
@@ -388,11 +831,19 @@ pub fn int_value_base(n: Int, base: Int) -> TeditNewValue []
 // what every other TOML writer does and what keeps a round trip from
 // growing digits.
 pub fn float_value(f: Float) -> TeditNewValue []
-    todo("toml-edit-nv.tedititem.float_value")
+    TeditNewValue {
+        kind: TeditFloat,
+        repr: float_repr(f),
+        items: [],
+        keys: [] }
 
 // A boolean value: `true` or `false`, which are TOML's only spellings.
 pub fn bool_value(b: Bool) -> TeditNewValue []
-    todo("toml-edit-nv.tedititem.bool_value")
+    TeditNewValue {
+        kind: TeditBool,
+        repr: str.from_bool(b),
+        items: [],
+        keys: [] }
 
 // An array value, rendered inline under the policy.
 //
@@ -400,7 +851,11 @@ pub fn bool_value(b: Bool) -> TeditNewValue []
 // want one element per line is the policy's `wrap_arrays_over`
 // deciding, not this call's.
 pub fn array_value(items: [TeditNewValue]) -> TeditNewValue []
-    todo("toml-edit-nv.tedititem.array_value")
+    TeditNewValue {
+        kind: TeditArray,
+        repr: "[" + str.join(items |> list.map(v => v.repr), ", ") + "]",
+        items: items,
+        keys: [] }
 
 // An inline table value: `{ a = 1, b = 2 }`.
 //
@@ -409,22 +864,47 @@ pub fn array_value(items: [TeditNewValue]) -> TeditNewValue []
 // because a constructor that answered a `Result` could not be nested
 // inside another constructor without unwrapping at every level.
 pub fn inline_table_value(keys: [Str], values: [TeditNewValue]) -> TeditNewValue []
-    todo("toml-edit-nv.tedititem.inline_table_value")
+    var pairs: [Str] = []
+    var i = 0
+    while i < list.len(keys) and i < list.len(values)
+        list.push(pairs, teditkey.render(teditkey.key_auto(keys[i])) + " = " + values[i].repr)
+        i = i + 1
+    TeditNewValue {
+        kind: TeditInlineTableValue,
+        repr: "{ " + str.join(pairs, ", ") + " }",
+        items: values,
+        keys: keys }
 
 // A value written exactly as the caller spells it.
 //
 // The escape hatch, and the reason the package does not need a
-// constructor per exotic spelling: a caller who wants `1979-05-27T07:32:00Z`
-// or a multi-line basic string writes the bytes and says what kind they
-// are.  The bytes are NOT validated here — `teditdoc.set` parses them
-// back and refuses what does not read as the declared kind, so a typo
-// is caught at the edit rather than at the next reader.
+// constructor per exotic spelling: a caller who wants
+// `1979-05-27T07:32:00Z` or a multi-line basic string writes the bytes
+// and says what kind they are.  The bytes are NOT validated here —
+// `teditdoc.set` parses them back and refuses what does not read as the
+// declared kind, so a typo is caught at the edit rather than at the
+// next reader.
 pub fn raw_value(kind: TeditValueKind, repr: Str) -> TeditNewValue []
-    todo("toml-edit-nv.tedititem.raw_value")
+    TeditNewValue { kind: kind, repr: repr, items: [], keys: [] }
 
 // Whether a new value's spelling parses as the kind it claims.
 //
 // What `teditdoc.set` runs over a `raw_value` before it accepts it,
 // published so a caller can ask first.
 pub fn new_value_ok(v: TeditNewValue) -> Bool []
-    todo("toml-edit-nv.tedititem.new_value_ok")
+    let text = str.trim(v.repr)
+    if str.len(text) == 0
+        return false
+    match v.kind
+        TeditStr              => decode_str_literal(text) != None
+        TeditInt              => decode_int_literal(text) != None
+        TeditFloat            => decode_float_literal(text) != None
+        TeditBool             => text == "true" or text == "false"
+        TeditArray            =>
+            str.starts_with(text, "[") and str.ends_with(text, "]")
+                and all_values_ok(v.items)
+        TeditInlineTableValue =>
+            str.starts_with(text, "{") and str.ends_with(text, "}")
+                and list.len(v.keys) == list.len(v.items)
+                and all_values_ok(v.items)
+        _                     => looks_like_datetime(text, v.kind)

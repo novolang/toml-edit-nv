@@ -1,0 +1,1010 @@
+// toml_edit_nv_edge_tests.nv — the edges of every module, and the
+// refusals the happy path never reaches.
+//
+// THE ASSERTION THIS SUITE EXISTS FOR: every line under src/ is
+// exercised by a test or excused in place. An editor is read by a
+// caller that only ever sees the documents it accepted, so the shapes
+// nobody writes on purpose — a header that never closes, a value that
+// is only a sign, a table an edit wrote that a later edit must refuse
+// to add to — are the ones a defect hides in. This suite walks them,
+// one module at a time, and pins what each one answers.
+//
+// The other five suites are the behaviour; this one is the surface
+// underneath it.
+
+use std.test
+use std.list
+use std.str
+use bytes
+use teditconv
+use teditdoc
+use tediterr
+use teditfmt
+use tedititem
+use teditkey
+use tomlnode
+use tomlread
+
+// A policy with everything at its tightest, for the arms of
+// `new_value_text` the defaults never take.
+// The document `text` parses to.  A fixture that does not parse is a defect in
+// the test, so it stops the run with the fixture named.
+fn parsed(text: Str) -> teditdoc.TeditDoc
+    let Ok(d) = teditdoc.parse(text) else core.panic.panic("the fixture does not parse")
+    d
+
+fn wrapped_policy() -> teditfmt.TeditPolicy
+    TeditPolicy {
+        space_around_eq: 0,
+        space_before_comment: 1,
+        indent: 2,
+        blank_lines_before_table: 0,
+        placement: TeditAppend,
+        table_style: TeditHeaderTable,
+        string_style: TeditBasicString,
+        wrap_arrays_over: 1,
+        space_in_braces: false,
+        ensure_trailing_newline: true,
+        comment_above: true }
+
+// ── Parsing: headers that do not close ───────────────────────────────
+
+@test
+fn test_a_header_that_never_closes_is_a_parse_error() [io]
+    test.case("no closing bracket at all")
+    match teditdoc.parse("[a\nx = 1\n")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.len(e.message()) > 0)
+
+    test.case("a header with an unquoted name that runs to the newline")
+    match teditdoc.parse("[a")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("an array header with one bracket")
+    match teditdoc.parse("[[a]\nx = 1\n")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a header closed twice, and a header with bytes after it")
+    // KEPT, NOT POLICED.  The reader stops at the closing bracket and
+    // the rest of the line rides in the item's decor, so the file's
+    // bytes are the file's and a round trip is the identity.  The
+    // specification forbids both spellings; an edit never writes one,
+    // and refusing here would mean the one caller that has such a file
+    // could not read it.
+    let d1 = parsed("[a]]\nx = 1\n")
+    test.assert(teditdoc.render(d1) == "[a]]\nx = 1\n")
+    test.assert(list.len(teditdoc.keys_of(d1, "a")) == 1)
+    let d2 = parsed("[a] x = 1\n")
+    test.assert(teditdoc.render(d2) == "[a] x = 1\n")
+
+@test
+fn test_a_key_path_the_reader_refuses_makes_the_header_a_refusal() [io]
+    test.case("a trailing dot names an empty segment")
+    match teditdoc.parse("[a.]\nx = 1\n")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.len(e.message()) > 0)
+
+    test.case("two dots in the middle")
+    match teditdoc.parse("[a..b]\nx = 1\n")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_header_over_a_value_is_refused() [io]
+    test.case("a header for a name a pair already holds")
+    match teditdoc.parse("a = 1\n[a]\nx = 2\n")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "defined twice"))
+
+    test.case("a header whose implicit parent is a pair")
+    match teditdoc.parse("a = 1\n[a.b]\nx = 2\n")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "already a value"))
+
+    test.case("an array header over a table")
+    match teditdoc.parse("[a]\nx = 1\n[[a]]\ny = 2\n")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "already a table"))
+
+    test.case("a table header over an array of tables")
+    match teditdoc.parse("[[a]]\nx = 1\n[a]\ny = 2\n")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "defined twice"))
+
+    test.case("a header naming a key one element of an array holds")
+    // KNOWN LIMITATION, and it is the walk's: `[a.b]` resolves its first
+    // segment through the item list, which finds the FIRST element of an
+    // array of tables, and a header that would define `b` in the second
+    // element is refused because the first one already holds the name.
+    // The specification reads `[a.b]` in the element the previous
+    // `[[a]]` opened.  Refusing is the conservative half of being wrong:
+    // an edit never writes an entry into the wrong element, and a file
+    // spelled this way needs the two headers swapped to be edited.
+    match teditdoc.parse("[[a]]\nb = 1\n[[a]]\n[a.b]\nx = 1\n")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "a.b is already a value"))
+
+    test.case("and a header naming an array of tables' own name")
+    match teditdoc.parse("[[a]]\n[[a.b]]\nx = 1\n[[a]]\n[a.b]\ny = 2\n")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "a.b is an array of tables"))
+
+    test.case("and a header with no newline after it is the same header")
+    match teditdoc.parse("a = 1\n[a]")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "defined twice"))
+
+// ── Parsing: values that do not end ──────────────────────────────────
+
+@test
+fn test_a_value_that_never_ends_is_a_refusal_or_an_empty_one() [io]
+    test.case("a basic string with no closing quote")
+    match teditdoc.parse("a = \"x\n")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a literal string with no closing quote")
+    match teditdoc.parse("a = 'x\n")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("an array that is never closed")
+    match teditdoc.parse("a = [1, 2\n")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("an inline table that is never closed")
+    match teditdoc.parse("a = { b = 1\n")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("an array holding an array that is never closed")
+    match teditdoc.parse("a = [[1]\n")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a string inside an array that is never closed")
+    match teditdoc.parse("a = [\"x\n")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_pair_with_no_value_is_a_parse_error() [io]
+    test.case("an `=` with nothing after it")
+    match teditdoc.parse("a =\n")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "no value"))
+
+    test.case("an `=` with only space after it")
+    match teditdoc.parse("a = \n")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "no value"))
+
+    test.case("and the same inside a table")
+    match teditdoc.parse("[t]\na =\n")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_bytes_that_are_not_utf8_are_refused_at_the_offset() [io]
+    test.case("a lone continuation byte")
+    match teditdoc.parse_bytes(bytes.from_byte_list([97, 32, 61, 32, 128]))
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a two-byte lead with nothing after it")
+    match teditdoc.parse_bytes(bytes.from_byte_list([97, 32, 61, 32, 194]))
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a three-byte lead with an ascii byte where a continuation belongs")
+    match teditdoc.parse_bytes(bytes.from_byte_list([97, 32, 61, 32, 224, 65, 65]))
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a four-byte lead, which is legal, and a five-byte lead, which is not")
+    let ok = bytes.from_byte_list([97, 32, 61, 32, 34, 240, 159, 152, 128, 34])
+    match teditdoc.parse_bytes(ok)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            test.assert(teditdoc.str_at(d, "a") == Some(str.from_char(128512)))
+    match teditdoc.parse_bytes(bytes.from_byte_list([97, 32, 61, 32, 245]))
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+// ── Round trips that carry multi-byte characters ─────────────────────
+
+@test
+fn test_a_document_of_wide_characters_round_trips_byte_for_byte() [io]
+    let e_acute = str.from_char(233)
+    let wide = str.from_char(20013) + str.from_char(25991)
+    let face = str.from_char(128512)
+    let src = "# caf" + e_acute + " " + wide + "\nname = \"na" + str.from_char(239) + "ve\"\nemoji = \"" + face + "\"\n"
+    let d = parsed(src)
+
+    test.case("the render is the input")
+    test.assert(teditdoc.render(d) == src)
+
+    test.case("and the values read back as the characters that were written")
+    test.assert(teditdoc.str_at(d, "name") == Some("na" + str.from_char(239) + "ve"))
+    test.assert(teditdoc.str_at(d, "emoji") == Some(face))
+
+    test.case("a set does not break the bytes after it")
+    let d2 = teditdoc.set(d, "name", tedititem.string_value(wide), teditfmt.defaults())!
+    test.assert(teditdoc.render(d2) == "# caf" + e_acute + " " + wide + "\nname = \"" + wide + "\"\nemoji = \"" + face + "\"\n")
+
+    test.case("and a removal takes the comment above it as well as its own line")
+    let d3 = teditdoc.remove(d2, "name")!
+    test.assert(teditdoc.render(d3) == "emoji = \"" + face + "\"\n")
+
+    test.case("the emoji survived both edits, byte for byte")
+    test.assert(teditdoc.str_at(d3, "emoji") == Some(face))
+
+// ── Keys an edit never writes ────────────────────────────────────────
+
+@test
+fn test_a_key_written_with_an_escape_reads_back_as_the_character() [io]
+    // A key the reader decodes and this package never spells itself: the
+    // escapes it writes are its own, and a file that carries the other
+    // four-digit spelling is read and round tripped rather than refused.
+    let bs = str.from_char(92)
+    let name = "a" + str.from_char(0x0AB9)
+    let src = "[\"" + "a" + bs + "u0aB9\"]\nx = 1\n"
+    let d = parsed(src)
+
+    test.case("the decoded name is the key the document holds")
+    // A name like this one cannot be written bare, so the path a caller
+    // reaches it by is the quoted spelling — which is the spelling the
+    // file has, escape and all.
+    let ks = teditdoc.keys_of(d, "")
+    test.assert(list.len(ks) == 1)
+    test.assert(ks[0].name == name)
+    test.assert(teditdoc.int_at(d, "\"a" + bs + "u0aB9\".x") == Some(1))
+    test.assert(teditdoc.str_at(d, name) == None)
+
+    test.case("and the bytes are the file's, not the decoded spelling's")
+    test.assert(teditdoc.render(d) == src)
+
+@test
+fn test_a_key_path_the_reader_cannot_split_is_refused() [io]
+    test.case("a bare key with a space in it")
+    match teditkey.path_segments("a b")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "bare key"))
+
+    test.case("a path that ends in a dot")
+    match teditkey.path_segments("a.")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("the last key of a path that is not a path is the written name")
+    test.assert(teditkey.last_key("").name == "")
+    test.assert(teditkey.last_key("a b").name == "a b")
+    test.assert(teditkey.last_key("a.b").name == "b")
+
+// ── Integers in every base ───────────────────────────────────────────
+
+@test
+fn test_an_integer_in_every_base_this_package_writes_and_reads() [io]
+    test.case("the four bases, and one that is not a base at all")
+    test.assert(tedititem.int_value_base(5, 2).repr == "0b101")
+    test.assert(tedititem.int_value_base(-5, 2).repr == "-0b101")
+    test.assert(tedititem.int_value_base(9, 8).repr == "0o11")
+    test.assert(tedititem.int_value_base(-9, 8).repr == "-0o11")
+    test.assert(tedititem.int_value_base(255, 16).repr == "0xff")
+    test.assert(tedititem.int_value_base(0, 16).repr == "0x0")
+    test.assert(tedititem.int_value_base(0, 2).repr == "0b0")
+    test.assert(tedititem.int_value_base(7, 10).repr == "7")
+    test.assert(tedititem.int_value_base(-7, 10).repr == "-7")
+    test.assert(tedititem.int_value_base(5, 3).repr == "5")
+
+    test.case("the literals all read back")
+    let d = parsed("a = 0x1f\nb = 0o17\nc = 0b1010\nd = 4_2\ne = +12\nf = -0\n")
+    test.assert(teditdoc.int_at(d, "a") == Some(31))
+    test.assert(teditdoc.int_at(d, "b") == Some(15))
+    test.assert(teditdoc.int_at(d, "c") == Some(10))
+    test.assert(teditdoc.int_at(d, "d") == Some(42))
+    test.assert(teditdoc.int_at(d, "e") == Some(12))
+    test.assert(teditdoc.int_at(d, "f") == Some(0))
+
+    test.case("a literal with no digits and one with a misplaced underscore")
+    let bad_ints = parsed("a = 0x\nb = _42\nc = 42_\n")
+    test.assert(teditdoc.int_at(bad_ints, "a") == None)
+    test.assert(teditdoc.int_at(bad_ints, "b") == None)
+    test.assert(teditdoc.int_at(bad_ints, "c") == None)
+
+    test.case("and a value of another kind has no integer")
+    let f = parsed("a = 1.5\nb = true\nc = \"5\"\nxs = [1]\nt = { k = 1 }\n")
+    test.assert(teditdoc.int_at(f, "a") == None)
+    test.assert(teditdoc.int_at(f, "b") == None)
+    test.assert(teditdoc.int_at(f, "c") == None)
+    test.assert(teditdoc.int_at(f, "xs") == None)
+    test.assert(teditdoc.int_at(f, "t") == None)
+
+// ── Date-times ───────────────────────────────────────────────────────
+
+@test
+fn test_a_date_time_of_every_shape_is_read_as_a_value() [io]
+    let src = "d = 2026-10-12\nl = 07:32:00\nt = 2026-10-12T07:32:00\nf = 2026-10-12T07:32:00.5\nz = 2026-10-12T07:32:00Z\no = 2026-10-12T07:32:00+02:00\n"
+    let d = parsed(src)
+
+    test.case("the document round trips")
+    test.assert(teditdoc.render(d) == src)
+
+    test.case("no date-time is read as a string or a number")
+    test.assert(teditdoc.str_at(d, "d") == None)
+    test.assert(teditdoc.int_at(d, "f") == None)
+    test.assert(teditdoc.bool_at(d, "o") == None)
+
+    test.case("and every one of them converts into the tree")
+    let v = teditconv.to_value(d)!
+    test.assert(tomlnode.len(v) == 6)
+
+    test.case("and a new value of the two shapes a document rarely carries is well spelled")
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditLocalTime, "07:32:00.5")))
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditOffsetDateTime, "2026-10-12T07:32:00+02:00")))
+
+    test.case("a value written with a lowercase hex escape reads back as the character")
+    let bs = str.from_char(92)
+    let escaped = parsed("a = \"" + bs + "u00e9\"\n")
+    test.assert((teditdoc.str_at(escaped, "a") ?? "nothing") == str.from_char(233))
+
+    test.case("a shape that only looks like a date is not one")
+    // `12:00` is a bare text and not a local time — a local time has
+    // three digits and two colons — so it is read as neither a date nor
+    // a string, and the quotes are what makes the second one a string.
+    let src2 = "a = 2026-10-12T07:32:00+02:00+03:00\nb = 12:00\nc = \"12:00\"\n"
+    let s = parsed(src2)
+    test.assert(teditdoc.render(s) == src2)
+    test.assert(teditdoc.str_at(s, "b") == None)
+    test.assert(teditdoc.str_at(s, "c") == Some("12:00"))
+
+// ── Every read of a path that is not there ───────────────────────────
+
+@test
+fn test_a_read_of_a_path_that_names_nothing_answers_nothing() [io]
+    let d = parsed("a = 1\n")
+
+    test.assert(teditdoc.get(d, "absent") == None)
+    test.assert(teditdoc.item_at(d, 99) == None)
+    test.assert(teditdoc.index_of(d, "absent") == -1)
+    test.assert(not teditdoc.contains(d, "absent"))
+    test.assert(list.len(teditdoc.keys_of(d, "absent")) == 0)
+    test.assert(teditdoc.str_at(d, "absent") == None)
+    test.assert(teditdoc.int_at(d, "absent") == None)
+    test.assert(teditdoc.bool_at(d, "absent") == None)
+    test.assert(teditdoc.span_of(d, "absent") == None)
+    test.assert(teditdoc.position_of(d, "absent") == (0, 0))
+    test.assert(teditdoc.comment_at(d, "absent") == "")
+    test.assert(teditdoc.bool_at(d, "a") == None and teditdoc.str_at(d, "a") == None)
+
+    test.case("and a path that is not a path names nothing either")
+    test.assert(teditdoc.index_of(d, "a b") == -1)
+    test.assert(teditdoc.index_of(d, "a.") == -1)
+
+// ── Comments, twice ──────────────────────────────────────────────────
+
+@test
+fn test_an_entry_whose_comment_this_document_wrote_is_still_editable() [io]
+    let p = teditfmt.defaults()
+    let d = parsed("a = 1\n\n# the file's own\nb = 2\n")
+
+    test.case("a comment above an entry")
+    let c = teditdoc.set_comment(d, "a", "first", p)!
+    test.assert(teditdoc.render(c) == "# first\na = 1\n\n# the file's own\nb = 2\n")
+    test.assert(teditdoc.comment_at(c, "a") == "first")
+
+    test.case("a set after it keeps the comment and moves the value")
+    let s = teditdoc.set(c, "a", tedititem.int_value(9), p)!
+    test.assert(teditdoc.render(s) == "# first\na = 9\n\n# the file's own\nb = 2\n")
+
+    test.case("a second comment replaces the first, line for line")
+    let c2 = teditdoc.set_comment(c, "a", "second", p)!
+    test.assert(teditdoc.render(c2) == "# second\na = 1\n\n# the file's own\nb = 2\n")
+    test.assert(teditdoc.comment_at(c2, "a") == "second")
+
+    test.case("and a removal takes the written line with the entry")
+    let r = teditdoc.remove(c2, "a")!
+    test.assert(teditdoc.render(r) == "\n# the file's own\nb = 2\n")
+    test.assert(teditdoc.comment_at(r, "b") == "the file's own")
+
+    test.case("an empty comment takes one off, and the bytes around it stay")
+    let off = teditdoc.set_comment(c, "a", "", p)!
+    test.assert(teditdoc.render(off) == "a = 1\n\n# the file's own\nb = 2\n")
+    test.assert(teditdoc.comment_at(off, "a") == "")
+
+    test.case("and the entry the comment was taken off is still editable")
+    let after = teditdoc.set(off, "a", tedititem.int_value(4), p)!
+    test.assert(teditdoc.render(after) == "a = 4\n\n# the file's own\nb = 2\n")
+
+@test
+fn test_a_comment_written_after_a_value_is_a_suffix() [io]
+    // The policy's own choice: the same call with `comment_above` off
+    // writes the comment on the entry's line.
+    let p = TeditPolicy {
+        space_around_eq: 1,
+        space_before_comment: 1,
+        indent: 0,
+        blank_lines_before_table: 1,
+        placement: TeditAppend,
+        table_style: TeditHeaderTable,
+        string_style: TeditAutoString,
+        wrap_arrays_over: -1,
+        space_in_braces: true,
+        ensure_trailing_newline: true,
+        comment_above: false }
+    let d = parsed("a = 1\nb = 2\n")
+
+    test.case("the comment lands after the value and before the newline")
+    let c = teditdoc.set_comment(d, "a", "note", p)!
+    test.assert(teditdoc.render(c) == "a = 1 # note\nb = 2\n")
+    test.assert(teditdoc.comment_at(c, "a") == "note")
+
+    test.case("and a set after it leaves the comment where it is")
+    let s = teditdoc.set(c, "a", tedititem.int_value(9), p)!
+    test.assert(teditdoc.render(s) == "a = 9 # note\nb = 2\n")
+
+    test.case("and taking it off gives back the line the file had")
+    let off = teditdoc.set_comment(c, "a", "", p)!
+    test.assert(teditdoc.render(off) == "a = 1\nb = 2\n")
+
+// ── Sets and removals in either order ────────────────────────────────
+
+@test
+fn test_two_sets_answer_the_same_in_either_document_order() [io]
+    let p = teditfmt.defaults()
+    let d = parsed("a = 1\nb = 2\nc = 3\n")
+    let ab = teditdoc.set(teditdoc.set(d, "b", tedititem.int_value(20), p)!, "a", tedititem.int_value(10), p)!
+    let ba = teditdoc.set(teditdoc.set(d, "a", tedititem.int_value(10), p)!, "b", tedititem.int_value(20), p)!
+
+    test.case("one document, whatever the order of the calls")
+    test.assert(teditdoc.render(ab) == "a = 10\nb = 20\nc = 3\n")
+    test.assert(teditdoc.render(ba) == "a = 10\nb = 20\nc = 3\n")
+
+    test.case("and one entry set twice is the second value")
+    let twice = teditdoc.set(ab, "a", tedititem.int_value(11), p)!
+    test.assert(teditdoc.render(twice) == "a = 11\nb = 20\nc = 3\n")
+
+@test
+fn test_an_entry_an_edit_wrote_takes_a_second_edit() [io]
+    let p = teditfmt.defaults()
+    let tie = parsed("[t]\nx = 1\n")
+    let w = teditdoc.insert(tie, "t.y", tedititem.int_value(2), p)!
+    test.assert(teditdoc.render(w) == "[t]\nx = 1\ny = 2\n")
+
+    test.case("set")
+    test.assert(teditdoc.render(teditdoc.set(w, "t.y", tedititem.int_value(9), p)!) == "[t]\nx = 1\ny = 9\n")
+
+    test.case("rename is the one edit a written entry does not take")
+    // A written entry's key is inside the text the edit wrote, and the
+    // name it would be given is a different length than the one there;
+    // the three edits that work all keep the key and rewrite what
+    // follows it.
+    match teditdoc.rename(w, "t.y", teditkey.key_auto("z"))
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "an entry written by an edit"))
+
+    test.case("remove")
+    test.assert(teditdoc.render(teditdoc.remove(w, "t.y")!) == "[t]\nx = 1\n")
+
+    test.case("and a second value written by the second set is the one the file holds")
+    let s2 = teditdoc.set(teditdoc.set(w, "t.y", tedititem.int_value(9), p)!, "t.y", tedititem.int_value(10), p)!
+    test.assert(teditdoc.render(s2) == "[t]\nx = 1\ny = 10\n")
+
+// ── The shapes an insert cannot place ────────────────────────────────
+
+@test
+fn test_an_entry_that_cannot_be_placed_is_refused_and_not_misplaced() [io]
+    let p = teditfmt.defaults()
+
+    test.case("a top-level pair after an edit wrote a table")
+    // THE PAIR HAS NOWHERE TO GO.  A top-level pair belongs above the
+    // first header, and every byte of this file was written by an edit
+    // whose text begins with one; the model appends a new line to that
+    // text's end, which is inside the table it wrote.  Appending would
+    // answer a file whose bytes say the pair is an entry of `[t]` while
+    // the tree says it is the file's — so the write is refused.
+    let t = teditdoc.insert(parsed(""), "t.x", tedititem.int_value(1), p)!
+    match teditdoc.insert(t, "z", tedititem.int_value(1), p)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "an entry under a table an edit wrote above it"))
+
+    test.case("and after an edit wrote a table under a table")
+    let chain = teditdoc.insert(parsed(""), "a.b.c", tedititem.int_value(1), p)!
+    match teditdoc.insert(chain, "z", tedititem.int_value(1), p)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "an entry under a table an edit wrote above it"))
+
+    test.case("two top-level pairs written into one empty file are placeable")
+    let z = teditdoc.insert(parsed(""), "z", tedititem.int_value(1), p)!
+    let w = teditdoc.insert(z, "w", tedititem.int_value(2), p)!
+    test.assert(teditdoc.render(w) == "z = 1\nw = 2\n")
+
+    test.case("and a top-level pair in a parsed file goes above the first header")
+    let pz = teditdoc.insert(parsed("a = 1\n[t]\nx = 1\n"), "z", tedititem.int_value(2), p)!
+    test.assert(teditdoc.render(pz) == "a = 1\nz = 2\n[t]\nx = 1\n")
+
+    test.case("an entry under a table whose block ends where an edit wrote one")
+    // The other side of the same disagreement: `[t]`'s block ends at the
+    // byte an edit wrote `[w]` at, so a line appended there is read back
+    // as an entry of `[w]`.
+    let d0 = parsed("[t]\nx = 1\n")
+    let with_w = teditdoc.insert(d0, "w.y", tedititem.int_value(1), p)!
+    test.assert(teditdoc.render(with_w) == "[t]\nx = 1\n\n[w]\ny = 1\n")
+    match teditdoc.insert(with_w, "t.z", tedititem.int_value(2), p)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "a table with an edit's table written after it"))
+
+    test.case("and the same offset under a table a dotted key made")
+    let dotted = teditdoc.insert(parsed("a.b = 1\n"), "a.c", tedititem.int_value(2), p)!
+    test.assert(teditdoc.render(dotted) == "a.b = 1\na.c = 2\n")
+    let dotted_w = teditdoc.insert(dotted, "w.y", tedititem.int_value(1), p)!
+    test.assert(teditdoc.render(dotted_w) == "a.b = 1\na.c = 2\n\n[w]\ny = 1\n")
+    match teditdoc.insert(dotted_w, "a.d", tedititem.int_value(3), p)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "a table with an edit's table written after it"))
+
+@test
+fn test_a_new_entry_under_an_implicit_parent_gets_a_line_of_its_own() [io]
+    let p = teditfmt.defaults()
+
+    test.case("a dotted key made the table, so the entry is written the same way")
+    let d = teditdoc.insert(parsed("a.b = 1\n"), "a.c", tedititem.int_value(2), p)!
+    test.assert(teditdoc.render(d) == "a.b = 1\na.c = 2\n")
+
+    test.case("a header made it, so the entry gets a header of its own")
+    // THE SHAPE DECIDES, NOT THE EDIT: `a` exists only as the first
+    // segment of a header an edit wrote, and an entry written beside it
+    // would be a root pair.  The super-table's header is written at the
+    // end of the file instead, which is the only place a pair under it
+    // can be read back from.
+    let h = teditdoc.insert(parsed(""), "a.b.c", tedititem.int_value(1), p)!
+    let d2 = teditdoc.insert(h, "a.z", tedititem.int_value(2), p)!
+    test.assert(teditdoc.render(d2) == "\n[a.b]\nc = 1\n\n[a]\nz = 2\n")
+    test.assert(teditdoc.int_at(d2, "a.b.c") == Some(1))
+    test.assert(teditdoc.int_at(d2, "a.z") == Some(2))
+
+    test.case("and an entry under a table the document parsed keeps the file's shape")
+    let base = parsed("package.name = \"x\"\n")
+    let pv = teditdoc.insert(base, "package.version", tedititem.string_value("1.0"), p)!
+    test.assert(teditdoc.render(pv) == "package.name = \"x\"\npackage.version = \"1.0\"\n")
+
+// ── set and retype refusals ──────────────────────────────────────────
+
+@test
+fn test_set_refuses_a_value_of_the_wrong_shape() [io]
+    let p = teditfmt.defaults()
+
+    test.case("an array onto a table")
+    let d = parsed("[t]\nxs = [1, 2]\n")
+    match teditdoc.set(d, "t", tedititem.array_value([tedititem.int_value(1)]), p)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "writing t as an array instead of a table"))
+
+    test.case("an array onto a table written between braces")
+    let q = parsed("t = { a = 1 }\n")
+    match teditdoc.set(q, "t", tedititem.array_value([tedititem.int_value(1)]), p)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "instead of a table written between braces"))
+
+    test.case("a table written between braces onto an array")
+    match teditdoc.set(d, "t.xs", tedititem.inline_table_value(["k"], [tedititem.int_value(1)]), p)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "instead of an array"))
+
+    test.case("a value that is not the kind it says it is")
+    match teditdoc.set(d, "t.xs", tedititem.raw_value(TeditInt, "0x"), p)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "does not read as an integer"))
+
+    test.case("and a path that names nothing at all")
+    match teditdoc.set(d, "t.absent", tedititem.int_value(1), p)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "no entry is named t.absent"))
+
+    test.case("and the empty path, which is the document and not an entry")
+    match teditdoc.set(d, "", tedititem.int_value(1), p)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.len(e.message()) > 0)
+
+@test
+fn test_retype_moves_a_table_between_the_two_spellings() [io]
+    let p = teditfmt.defaults()
+
+    test.case("a header becomes a pair written between braces")
+    let d = parsed("[t]\nxs = [1, 2]\n")
+    let inlined = teditdoc.retype(d, "t", TeditInlineStyle, p)!
+    test.assert(teditdoc.render(inlined) == "t = { xs = [1, 2] }\n")
+    test.assert(teditdoc.int_at(inlined, "t.xs") == None or list.len(teditdoc.keys_of(inlined, "t")) == 1)
+
+    test.case("and an empty header becomes an empty pair")
+    let empty_tbl = teditdoc.retype(parsed("[t]\n"), "t", TeditInlineStyle, p)!
+    test.assert(teditdoc.render(empty_tbl) == "t = {}\n")
+
+    test.case("a pair written between braces becomes a header at the end")
+    let q = parsed("z = 0\nt = { xs = 1 }\n")
+    let headed = teditdoc.retype(q, "t", TeditHeaderTable, p)!
+    test.assert(teditdoc.render(headed) == "z = 0\n\n[t]\nxs = 1\n")
+
+    test.case("a default style asked of a policy reads the document's own answer")
+    let resolved_doc = teditdoc.retype(d, "t", TeditMatchDocument, teditfmt.defaults())!
+    test.assert(teditdoc.render(resolved_doc) == "[t]\nxs = [1, 2]\n")
+    let resolved_fixed = teditdoc.retype(d, "t", TeditMatchDocument, TeditPolicy {
+        space_around_eq: 1,
+        space_before_comment: 1,
+        indent: 0,
+        blank_lines_before_table: 1,
+        placement: TeditAppend,
+        table_style: TeditInlineStyle,
+        string_style: TeditBasicString,
+        wrap_arrays_over: -1,
+        space_in_braces: true,
+        ensure_trailing_newline: true,
+        comment_above: true })!
+    test.assert(teditdoc.render(resolved_fixed) == "t = { xs = [1, 2] }\n")
+
+    test.case("a header is already a header, and a table is what a header holds")
+    let same = teditdoc.retype(d, "t", TeditHeaderTable, p)!
+    test.assert(teditdoc.render(same) == teditdoc.render(d))
+
+    test.case("and an array is neither")
+    match teditdoc.retype(d, "t.xs", TeditHeaderTable, p)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "as a header instead of an array"))
+
+    test.case("a path that names nothing")
+    match teditdoc.retype(d, "absent", TeditInlineStyle, p)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "no entry is named absent"))
+
+    test.case("removals and renames of a path that names nothing")
+    match teditdoc.remove(d, "absent")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "no entry is named absent"))
+    match teditdoc.rename(d, "absent", teditkey.key_auto("x"))
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "no entry is named absent"))
+
+// ── Inference: the habits a document shows ───────────────────────────
+
+@test
+fn test_infer_reads_the_habits_a_document_shows() [io]
+    test.case("a manifest: pairs, one header, a blank line, a comment above")
+    test.assert(teditfmt.infer_confidence("# a manifest\nname = \"x\"\n\n[dependencies]\nserde = \"1\"\n") == 50)
+
+    test.case("a trailing comment is counted as a comment too")
+    test.assert(teditfmt.infer_confidence("a = 1 # why\nb = 2\n") == 40)
+
+    test.case("a closer with nothing open cannot take the depth below zero")
+    test.assert(teditfmt.infer_confidence("a = 1\n]\n") == 30)
+    let closed = teditfmt.infer("a = 1\n]\n")
+    test.assert(closed.space_around_eq == 1)
+    test.assert(closed.blank_lines_before_table == 1)
+
+    test.case("an empty document is every default, and says so")
+    test.assert(teditfmt.infer_confidence("") == 0)
+
+    test.case("pairs written indented and tight")
+    let tight = teditfmt.infer("[t]\n  a=1\n  b=2\n")
+    test.assert(teditfmt.infer_confidence("[t]\n  a=1\n  b=2\n") == 55)
+    test.assert(tight.space_around_eq == 0)
+    test.assert(tight.indent == 2)
+    test.assert(tight.blank_lines_before_table == 0)
+
+    test.case("one document with every habit at once is placed sorted")
+    let all = teditfmt.infer("a = 1 # c\n  b = 2\nxs = [1, 2]\n\n[t]\nc = 3\n")
+    test.assert(teditfmt.infer_confidence("a = 1 # c\n  b = 2\nxs = [1, 2]\n\n[t]\nc = 3\n") == 90)
+    test.assert(all.space_around_eq == 1)
+    test.assert(all.space_before_comment == 1)
+    test.assert(all.blank_lines_before_table == 1)
+    test.assert_true(all.space_in_braces, "a document that spaces its braces infers it")
+    test.assert(all.wrap_arrays_over == -1)
+    let placed = match all.placement
+        TeditSorted => true
+        _           => false
+    test.assert(placed)
+
+    test.case("a key the splitter cannot read inside a group is ordered by its bytes")
+    test.assert(teditfmt.infer_confidence("x y = 1\nz = 2\n") == 30)
+
+    test.case("a first key the splitter cannot read is ordered by its bytes")
+    let odd = teditfmt.infer("x y = 1\n[t]\na = 2\n")
+    test.assert(teditfmt.infer_confidence("x y = 1\n[t]\na = 2\n") == 40)
+    let odd_placed = match odd.placement
+        TeditSorted => true
+        _           => false
+    test.assert_false(odd_placed, "two groups whose first key cannot be split are not sorted")
+
+// ── Rendering a value: the style a string can legally take ───────────
+
+@test
+fn test_quote_string_answers_the_style_the_value_can_legally_take() [io]
+    let p = teditfmt.defaults()
+    let bs = str.from_char(92)
+
+    test.case("an ordinary value is a basic string")
+    test.assert(teditfmt.quote_string("plain", p) == "\"plain\"")
+
+    test.case("a value with a backslash is written literally instead")
+    test.assert(teditfmt.quote_string("a" + bs + "b", p) == "'a" + bs + "b'")
+
+    test.case("a value with a newline is multiline whatever the policy asks for")
+    let three = teditfmt.quote_string("a\nb", wrapped_policy())
+    test.assert(str.starts_with(three, "\"\"\""))
+    test.assert(str.contains(three, "a"))
+
+    test.case("a value with a single quote in it cannot be literal")
+    test.assert(teditfmt.quote_string("it's", p) == "\"it's\"")
+    let wanted = teditfmt.infer("a = 'x'\n")
+    let style = teditfmt.string_style_for("it's", wanted)
+    let literal = match style
+        TeditLiteralString => true
+        _                  => false
+    test.assert_false(literal, "a single quote in the value forces a basic string")
+
+// ── Trees and documents: both directions ─────────────────────────────
+
+@test
+fn test_from_value_writes_arrays_and_inline_tables_under_a_tight_policy() [io]
+    let p = wrapped_policy()
+
+    test.case("an array longer than the wrap limit goes one item per line")
+    let arr = teditconv.from_value(tomlread.parse("a = [1, 2]\n")!, p)!
+    let arr_text = teditdoc.render(arr)
+    test.assert(str.contains(arr_text, "=[\n"))
+    test.assert(str.contains(arr_text, "  1,\n"))
+    test.assert(teditdoc.render(parsed(arr_text)) == arr_text)
+
+    test.case("a table written as a pair between braces keeps the policy's spacing")
+    let inline = TeditPolicy {
+        space_around_eq: 0,
+        space_before_comment: 1,
+        indent: 2,
+        blank_lines_before_table: 0,
+        placement: TeditAppend,
+        table_style: TeditInlineStyle,
+        string_style: TeditBasicString,
+        wrap_arrays_over: 1,
+        space_in_braces: false,
+        ensure_trailing_newline: true,
+        comment_above: true }
+    let tbl = teditconv.from_value(tomlread.parse("a = { x = 1 }\n")!, inline)!
+    test.assert(teditdoc.render(tbl) == "a={x=1}\n")
+
+    test.case("and the same table under a header policy is written as a header")
+    let headed = teditconv.from_value(tomlread.parse("a = { x = 1 }\n")!, p)!
+    test.assert(teditdoc.render(headed) == "[a]\n  x=1\n")
+
+@test
+fn test_array_tables_read_back_whole_and_write_back_with_a_blank_line() [io]
+    let d = parsed("[[bin]]\nname = \"a\"\n[[bin]]\nname = \"b\"\nx = 1\n")
+    let v = teditconv.to_value(d)!
+    test.assert(tomlnode.len(v) == 1)
+    let back = teditconv.from_value(v, teditfmt.defaults())!
+    test.assert(str.contains(teditdoc.render(back), "[[bin]]\nname = \"a\"\n\n[[bin]]\nname = \"b\"\n"))
+
+    test.case("two arrays of different names are two keys, and each group ends at the next")
+    let two = parsed("[[a]]\nname = 1\n[[b]]\nname = 2\n")
+    test.assert(tomlnode.len(teditconv.to_value(two)!) == 2)
+
+    test.case("and one unreadable value in a later element makes the whole tree a refusal")
+    let bad = parsed("[[bin]]\nname = \"a\"\n[[bin]]\nname = \"b\"\nbad = 1.5_\n")
+    match teditconv.to_value(bad)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "not a TOML float"))
+
+@test
+fn test_replace_value_takes_the_tables_the_new_value_no_longer_has() [io]
+    let p = teditfmt.defaults()
+    let deep = parsed("[t]\nx = 1\n[t.u]\ny = 2\nz = 3\n")
+    let want = tomlread.parse("t = { x = 1, u = { y = 2 } }\n")!
+    let r = teditconv.replace_value(deep, "", want, p)!
+    test.assert(teditdoc.render(r) == "[t]\nx = 1\n[t.u]\ny = 2\n")
+    test.assert(teditconv.value_eq(r, want))
+
+// ── Reads that must answer nothing rather than a wrong answer ────────
+
+@test
+fn test_a_value_the_reader_cannot_read_answers_nothing() [io]
+    test.case("a float with a trailing underscore")
+    let bad = parsed("a = 1.5_\n")
+    match teditconv.to_value(bad)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.len(e.message()) > 0)
+
+    test.case("an integer that is only a sign, and one with a letter in it")
+    let odd = parsed("a = -\nb = 1f\nc = TRUE\ns = \"5\"\n")
+    test.assert(teditdoc.int_at(odd, "a") == None)
+    test.assert(teditdoc.int_at(odd, "b") == None)
+    test.assert(teditdoc.bool_at(odd, "c") == None)
+    test.assert(teditdoc.int_at(odd, "s") == None)
+    let read = match teditdoc.str_at(odd, "s")
+        Some(x) => x
+        None    => "nothing"
+    test.assert(read == "5")
+
+// ── Dotted keys: a path inside a header keeps its spelling ───────────
+
+@test
+fn test_a_dotted_key_inside_a_table_keeps_the_spelling_it_was_written_with() [io]
+    let d = parsed("[t]\na.b = 1\n")
+    test.assert((teditdoc.int_at(d, "t.a.b") ?? -1) == 1)
+    test.assert(teditdoc.render(d) == "[t]\na.b = 1\n")
+
+    test.case("and an edit to it rewrites the value and nothing else")
+    let edited = teditdoc.set(d, "t.a.b", tedititem.int_value(2), teditfmt.defaults())!
+    test.assert(teditdoc.render(edited) == "[t]\na.b = 2\n")
+    test.assert((teditdoc.int_at(edited, "t.a.b") ?? -1) == 2)
+
+    test.case("a header with two segments implies one table under the other")
+    let nested = parsed("[a.b]\nx = 1\n")
+    test.assert(teditdoc.render(nested) == "[a.b]\nx = 1\n")
+    test.assert((teditdoc.int_at(nested, "a.b.x") ?? -1) == 1)
+    test.assert(list.len(teditdoc.keys_of(nested, "a")) == 1)
+
+    test.case("and a third segment implies the table under the two")
+    let deep = parsed("[a.b.c]\nx = 1\n")
+    test.assert((teditdoc.int_at(deep, "a.b.c.x") ?? -1) == 1)
+    test.assert(list.len(teditdoc.keys_of(deep, "a.b")) == 1)
+
+// ── Inline tables that are not tables ────────────────────────────────
+
+@test
+fn test_a_brace_body_that_is_not_a_pair_list_never_rewrites_itself() [io]
+    test.case("a member with no value, and one whose key cannot split")
+    let no_value = parsed("a = { x }\n")
+    test.assert(teditdoc.render(no_value) == "a = { x }\n")
+    let odd_key = parsed("a = { x y = 1 }\n")
+    test.assert(teditdoc.render(odd_key) == "a = { x y = 1 }\n")
+
+    test.case("two members are two children of the one value")
+    let two = parsed("a = { x = 1, y = 2 }\n")
+    test.assert(teditdoc.render(two) == "a = { x = 1, y = 2 }\n")
+    test.assert(list.len(teditdoc.keys_of(two, "a")) == 2)
+
+    test.case("a comment where a member should start")
+    let commented = parsed("a = { # c\nx = 1 }\n")
+    test.assert(str.contains(teditdoc.render(commented), "# c"))
+
+    test.case("but a brace that never closes is a refusal")
+    var refused = 0
+    for src in ["a = { x = \n", "a = [1, [2\n", "a =", "\"a = 1\n"]
+        match teditdoc.parse(src)
+            Ok(ok) => test.assert(str.len(teditdoc.render(ok)) >= 0)
+            Err(_) =>
+                refused = refused + 1
+    test.assert(refused == 4)
+
+// ── Key paths: the bytes a path does and does not split on ───────────
+
+@test
+fn test_a_key_path_with_a_byte_that_does_not_split_it_is_refused() [io]
+    test.case("a space inside a path")
+    let spaced = match teditkey.path_segments("a b")
+        Err(_) => true
+        Ok(_)  => false
+    test.assert(spaced)
+
+    test.case("a bracket is not a bare key")
+    let bracketed = match teditkey.path_segments("[a]")
+        Err(_) => true
+        Ok(_)  => false
+    test.assert(bracketed)
+
+    test.case("text after a quoted key")
+    let after = match teditkey.path_segments("\"a\"b")
+        Ok(_)  => "accepted"
+        Err(e) => teditkey.key_error_message(e)
+    test.assert(str.contains(after, "text after a quoted key"))
+
+    test.case("and a path that is not a path is not a prefix either")
+    test.assert_false(teditkey.path_starts_with("a b", "a"), "a trailing byte is not a path")
+
+    test.case("the last key of nothing is the empty key")
+    test.assert(teditkey.is_empty(teditkey.last_key("")))
+
+// ── Comments on an entry that already has one ────────────────────────
+
+@test
+fn test_set_comment_over_a_comment_the_file_already_carried() [io]
+    let p = teditfmt.defaults()
+
+    test.case("clearing removes a comment that was parsed above the entry")
+    let above = teditdoc.set_comment(parsed("# old\na = 1\n"), "a", "", p)!
+    test.assert(teditdoc.render(above) == "a = 1\n")
+    test.assert(teditdoc.int_at(above, "a") == Some(1))
+
+    test.case("setting one above a parsed comment replaces the line the file carried")
+    // An entry carries one comment (`comment_at` answers the prefix when
+    // there is one), so a set takes the file's comment away and writes
+    // the new one in its place.
+    let replaced = teditdoc.set_comment(parsed("# old\na = 1\n"), "a", "new", p)!
+    test.assert(teditdoc.render(replaced) == "# new\na = 1\n")
+    test.assert(teditdoc.comment_at(replaced, "a") == "new")
+
+    test.case("and a comment parsed after the value is replaced too")
+    let moved = teditdoc.set_comment(parsed("a = 1 # old\n"), "a", "new", p)!
+    test.assert(teditdoc.render(moved) == "# new\na = 1\n")
+    test.assert(teditdoc.comment_at(moved, "a") == "new")
+
+    test.case("clearing removes a comment parsed after the value")
+    let tail = teditdoc.set_comment(parsed("a = 1 # old\n"), "a", "", p)!
+    test.assert(teditdoc.render(tail) == "a = 1\n")
+    test.assert(teditdoc.comment_at(tail, "a") == "")
+    test.assert(teditdoc.int_at(tail, "a") == Some(1))
+
+    test.case("clearing removes both when the file carried one above and one after")
+    let both = teditdoc.set_comment(parsed("# above\na = 1 # after\nb = 2\n"), "a", "", p)!
+    test.assert(teditdoc.render(both) == "a = 1\nb = 2\n")
+    test.assert(teditdoc.comment_at(both, "a") == "")
+
+    test.case("with the comment after the value, a set replaces a parsed one on that line")
+    // `compact_policy` writes the comment after the value with no space.
+    let after = teditfmt.compact_policy()
+    let trailing = teditdoc.set_comment(parsed("a = 1 # old\n"), "a", "new", after)!
+    test.assert(teditdoc.render(trailing) == "a = 1# new\n")
+    test.assert(teditdoc.comment_at(trailing, "a") == "new")
+
+    test.case("what an edit wrote over a parsed comment can be taken back, and neither returns")
+    let once = teditdoc.set_comment(parsed("# old\na = 1 # tail\n"), "a", "new", p)!
+    let off = teditdoc.set_comment(once, "a", "", p)!
+    test.assert(teditdoc.render(off) == "a = 1\n")
+    test.assert(teditdoc.comment_at(off, "a") == "")
+
+    test.case("a CRLF line keeps its line ending when its comment is cleared")
+    let crlf = teditdoc.set_comment(parsed("a = 1 # old\r\nb = 2\r\n"), "a", "", p)!
+    test.assert(teditdoc.render(crlf) == "a = 1\r\nb = 2\r\n")
+
+    test.case("clearing a member of an inline table leaves the line as it was")
+    let inline = parsed("t = { x = 1 } # about t\n")
+    let same = teditdoc.set_comment(inline, "t.x", "", p)!
+    test.assert(teditdoc.render(same) == "t = { x = 1 } # about t\n")
+
+    test.case("and after a replace the entry still edits and removes")
+    let edited = teditdoc.set(replaced, "a", tedititem.int_value(2), p)!
+    test.assert(teditdoc.render(edited) == "# new\na = 2\n")
+    let gone = teditdoc.remove(replaced, "a")!
+    test.assert(teditdoc.render(gone) == "")
+
+@test
+fn test_a_document_that_ends_without_a_newline_still_takes_a_comment() [io]
+    let p = teditfmt.defaults()
+    let d = parsed("a = 1")
+    test.assert(teditdoc.render(d) == "a = 1")
+    let c = teditdoc.set_comment(d, "a", "why", p)!
+    test.assert(teditdoc.render(c) == "# why\na = 1")
+    test.assert((teditdoc.int_at(c, "a") ?? -1) == 1)
+
+@test
+fn test_a_kind_name_takes_the_article_the_sentence_it_lands_in_needs() [io]
+    // `tediterr.with_article` is public because a caller building a
+    // shape refusal out of `tedititem.kind_name` needs the same
+    // article every sentence this package writes has.
+    test.case("a vowel takes `an`, a consonant takes `a`")
+    test.assert(tediterr.with_article("integer") == "an integer")
+    test.assert(tediterr.with_article("offset date-time") == "an offset date-time")
+    test.assert(tediterr.with_article("table") == "a table")
+    test.assert(tediterr.with_article("local time") == "a local time")
+
+    test.case("and the sentence a refusal builds carries it")
+    let e = tediterr.TeditNotATable(path: "a.b", found: "integer")
+    test.assert(str.contains(e.message(), "a.b is an integer and cannot hold entries"))
+    let bad = tediterr.TeditBadValue(path: "a", repr: "1.5_", want: "float")
+    test.assert(str.contains(bad.message(), "does not read as a float"))
+
+@test
+fn test_a_utf8_sequence_cut_off_by_the_end_of_the_bytes_is_refused() [io]
+    match teditdoc.parse_bytes(bytes.from_byte_list([97, 32, 61, 32, 226, 130]))
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.len(e.message()) > 0)
+
+@test
+fn test_an_integer_with_a_leading_zero_or_a_stray_sign_is_read_or_refused_by_its_digits() [io]
+    test.case("a zero followed by an underscore is a decimal that starts with zero")
+    test.assert(tedititem.new_value_ok(tedititem.raw_value(TeditInt, "0_5")))
+
+    test.case("a byte that is no digit in any base ends the number")
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditInt, "4+2")))
+    test.assert(not tedititem.new_value_ok(tedititem.raw_value(TeditInt, "4z2")))

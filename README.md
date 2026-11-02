@@ -12,11 +12,6 @@ The model is the Rust crate [toml_edit](https://docs.rs/toml_edit), whose
 [config-nv](https://novo-lang.org/packages/config-nv) reads configuration and
 does not write it. This is the package that writes.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared with
-its full signature, but every body is a `todo()` that panics when called. The
-package is published so its design can be reviewed and depended on before it is
-implemented. Version 0.1.0 will be the first working release.
-
 ## What it is
 
 A **document** is the text of a TOML file plus a list of the items parsed out
@@ -84,8 +79,7 @@ fn main() [io]
                     println(teditdoc.render(d2))
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test` fails
-on purpose: every test reaches a `not implemented` panic.
+Build and test with `novo pkg build` and `novo test`.
 
 ## What the package contains
 
@@ -235,16 +229,12 @@ into any sink implementing `Write`.
 ```bash
 novo test tests                            # every suite
 novo test tests/teditdoc_tests.nv          # the worked example, and one splice
+novo test tests/teditroundtrip_tests.nv    # the bytes nobody edited, and the ones nobody meant to
 novo test tests/tedititem_tests.nv         # which bytes came from where
 novo test tests/teditkey_tests.nv          # three spellings of one key
 novo test tests/teditsurface_tests.nv      # the rest of the surface
 novo test tests/teditconv_tests.nv         # the crossing to toml-nv
 ```
-
-`novo test` fails on purpose today. Every assertion reaches a `not implemented:
-toml-edit-nv.<module>.<fn>` panic, because every body is a `todo()`. The
-`teditconv` suite reaches panics from toml-nv as well, which is an interface
-too.
 
 The parse cases come from [toml-test](https://github.com/toml-lang/toml-test)'s
 valid and invalid corpora. The preservation cases come from `toml_edit`'s own
@@ -256,30 +246,6 @@ splice, that a freshly parsed document reports every raw as original, that
 `name`, `"name"` and `'name'` compare equal while each renders as itself, and
 that `teditconv.apply_value` produces a diff the size of the difference rather
 than the size of the file.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| `tedititem.TeditOrigin`, `.TeditRaw`, `.TeditDecor`, `.TeditItemKind`, `.TeditValueKind`, `.TeditItem`, `.TeditNewValue` | declared |
-| `tedititem`'s five raw functions, from `raw_text` to `made` | no |
-| `tedititem`'s decor and comment readers, from `decor_of` to `suffix_comment` | no |
-| `tedititem`'s value readers, from `kind_of` to `value_untouched` | no |
-| `tedititem`'s nine value constructors, from `string_value` to `new_value_ok` | no |
-| `teditkey.TeditKeyStyle`, `.TeditKey`, `.TeditKeyError`, `impl Error for TeditKeyError` | declared |
-| `teditkey`'s seventeen functions, from `key` to `key_error_at` | no |
-| `teditfmt.TeditPlacement`, `.TeditTableStyle`, `.TeditStringStyle`, `.TeditPolicy` | declared |
-| `teditfmt`'s ten functions, from `defaults` to `indent_for` | no |
-| `teditdoc.TeditDoc`, `.TeditSplice` | declared |
-| `teditdoc.parse`, `.parse_bytes` | no |
-| `teditdoc.render`, `.render_bytes`, `.render_into`, `.render_len`, `.render_to` | no |
-| `teditdoc.is_untouched`, `.edits`, `.made_count`, `.raw_str` | no |
-| `teditdoc`'s reads, from `get` to `position_of` | no |
-| `teditdoc.set`, `.insert`, `.upsert`, `.remove`, `.rename`, `.retype` | no |
-| `teditdoc.set_comment`, `.comment_at` | no |
-| `tediterr.TeditError`, `impl Error for TeditError` | declared |
-| `tediterr.error_line`, `.error_col`, `.error_path`, `.is_parse_error`, `.render`, `.from_key_error` | no |
-| `teditconv`'s eight functions, from `to_value` to `value_eq` | no |
 
 ## Licence
 

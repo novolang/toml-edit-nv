@@ -1,10 +1,6 @@
 // teditconv_tests.nv — the crossing to toml-nv's value tree, and the
 // one call that earns it.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented` — in this suite from both
-// packages, since toml-nv 0.0.3 is an interface too.
-//
 // THE ASSERTION THIS SUITE EXISTS FOR: `apply_value` writes a subtree
 // into a document and produces a diff the size of the DIFFERENCE. A
 // caller that rendered the merged tree instead would have rewritten
@@ -20,6 +16,12 @@ use teditfmt
 use tomlnode
 use tomlread
 
+// The document `text` parses to.  A fixture that does not parse is a defect in
+// the test, so it stops the run with the fixture named.
+fn parsed(text: Str) -> teditdoc.TeditDoc
+    let Ok(d) = teditdoc.parse(text) else core.panic.panic("the fixture does not parse")
+    d
+
 fn src() -> Str
     let lines = ["# the server", "[server]", "host = \"localhost\"  # dev only",
                  "port = 8080", "", "[logging]", "level = \"info\"", ""]
@@ -27,7 +29,7 @@ fn src() -> Str
 
 @test
 fn test_a_document_answers_the_data_it_holds() [io]
-    let d = teditdoc.parse(src())!
+    let d = parsed(src())
 
     test.case("to_value gives a tree with no trivia in it")
     match teditconv.to_value(d)
@@ -46,7 +48,7 @@ fn test_a_document_answers_the_data_it_holds() [io]
 
 @test
 fn test_apply_value_touches_only_what_differs() [io]
-    let d = teditdoc.parse(src())!
+    let d = parsed(src())
     let want = tomlread.parse("host = \"localhost\"\nport = 9090\n")!
 
     test.case("value_diff answers before anything is touched")
@@ -69,7 +71,7 @@ fn test_apply_value_touches_only_what_differs() [io]
 
 @test
 fn test_apply_value_does_not_delete_what_the_tree_does_not_carry() [io]
-    let d = teditdoc.parse(src())!
+    let d = parsed(src())
     let partial = tomlread.parse("port = 9090\n")!
     let d2 = teditconv.apply_value(d, "server", partial, teditfmt.defaults())!
 
@@ -101,7 +103,7 @@ fn test_a_document_made_from_a_tree_is_honest_about_its_bytes() [io]
 
 @test
 fn test_the_round_trip_holds_for_data_and_not_for_files() [io]
-    let d = teditdoc.parse(src())!
+    let d = parsed(src())
     let v = teditconv.to_value(d)!
     let e = teditconv.from_value(v, teditfmt.defaults())!
 
@@ -122,3 +124,237 @@ fn test_new_value_of_is_the_per_value_half() [io]
 
     test.case("a scalar crosses without a tree being built around it")
     test.assert(teditconv.new_value_of(v).repr == "42")
+
+// ── The crossing's whole surface ─────────────────────────────────────
+
+// A policy that writes every table between braces, with `space` the only
+// difference from `teditfmt.defaults()`.
+fn inline_policy(space: Bool) -> teditfmt.TeditPolicy
+    TeditPolicy {
+        space_around_eq: 1,
+        space_before_comment: 1,
+        indent: 0,
+        blank_lines_before_table: 1,
+        placement: TeditAppend,
+        table_style: TeditInlineStyle,
+        string_style: TeditAutoString,
+        wrap_arrays_over: -1,
+        space_in_braces: space,
+        ensure_trailing_newline: true,
+        comment_above: true }
+
+// `teditfmt.defaults()` with arrays broken above `over` elements.
+fn wrapping_policy(over: Int) -> teditfmt.TeditPolicy
+    TeditPolicy {
+        space_around_eq: 1,
+        space_before_comment: 1,
+        indent: 0,
+        blank_lines_before_table: 1,
+        placement: TeditAppend,
+        table_style: TeditMatchDocument,
+        string_style: TeditAutoString,
+        wrap_arrays_over: over,
+        space_in_braces: true,
+        ensure_trailing_newline: true,
+        comment_above: true }
+
+@test
+fn test_an_array_of_tables_crosses_as_an_array_of_tables() [io]
+    let text = "[[bin]]\nname = \"x\"\nport = 1\n\n[[bin]]\nname = \"y\"\nport = 2\n"
+    let d = parsed(text)
+    let v = teditconv.to_value(d)!
+
+    test.case("the two elements are ONE pair whose value is an array of two tables")
+    test.assert(tomlnode.len(v) == 1)
+    test.assert(tomlnode.type_name(v) != "table-with-two-bins")
+
+    test.case("and it is the tree toml-nv's own reader answers for the same file")
+    test.assert(tomlnode.equal(v, tomlread.parse(text)!))
+
+    test.case("the document's own bytes are untouched by any of it")
+    test.assert(teditdoc.render(d) == text)
+
+    test.case("and writing the tree back spells the elements as `[[bin]]` again")
+    let e = teditconv.from_value(v, teditfmt.defaults())!
+    test.assert(str.count(teditdoc.render(e), "[[bin]]") == 2)
+    test.assert(teditconv.value_eq(e, v))
+
+@test
+fn test_every_kind_of_value_crosses_in_both_directions() [io]
+    let text = "s = \"a\\tb\"\ni = 7\nf = 1.5\nb = true\nod = 1979-05-27T07:32:00Z\n"
+        + "ldt = 1979-05-27T07:32:00\nld = 1979-05-27\nlt = 07:32:00\nxs = [1, 2]\nit = { a = 1 }\n"
+    let d = parsed(text)
+    let v = teditconv.to_value(d)!
+
+    test.case("the tree is toml-nv's own reader's tree for the same bytes")
+    test.assert(tomlnode.equal(v, tomlread.parse(text)!))
+
+    test.case("an inline table is a table, read structurally and not by re-parsing braces")
+    test.assert(tomlnode.len(teditconv.value_at(d, "it")!) == 1)
+
+    test.case("a scalar crosses back with toml-nv's own writer's spelling")
+    let scalars = ["42", "1.5", "true", "1979-05-27T07:32:00Z",
+                   "1979-05-27T07:32:00", "1979-05-27", "07:32:00"]
+    for t in scalars
+        let one = tomlread.parse_value(t)!
+        test.assert(teditconv.new_value_of(one).repr == tomlwrite.value_to_string(one))
+
+    test.case("a string is this package's spelling of it, and a container its own")
+    test.assert(teditconv.new_value_of(tomlread.parse_value("\"s\"")!).repr == "\"s\"")
+    test.assert(teditconv.new_value_of(tomlread.parse_value("[1, 2]")!).repr == "[1, 2]")
+    test.assert(teditconv.new_value_of(tomlread.parse_value("{ a = 1 }")!).repr == "{ a = 1 }")
+
+@test
+fn test_a_value_whose_shape_is_wrong_is_refused_rather_than_rewritten() [io]
+    let d = parsed("[server]\nhost = \"h\"\n")
+
+    test.case("every kind but a table, where the file has a table")
+    let scalars = ["1", "1.5", "true", "\"s\"", "[1]",
+                   "1979-05-27T07:32:00Z", "1979-05-27T07:32:00", "1979-05-27", "07:32:00"]
+    for t in scalars
+        let one = tomlread.parse_value(t)!
+        match teditconv.apply_value(d, "server", one, teditfmt.defaults())
+            Ok(_)  => test.assert(false)
+            Err(e) =>
+                test.assert(str.contains(e.message(), "server"))
+                test.assert(str.contains(e.message(), "table"))
+
+    test.case("and a table where the file has a number, which is the other direction")
+    let e = parsed("port = 8080\n")
+    match teditconv.apply_value(e, "port", tomlread.parse_value("{ a = 1 }")!, teditfmt.defaults())
+        Ok(_)   => test.assert(false)
+        Err(er) => test.assert(str.contains(er.message(), "port"))
+
+    test.case("but a table where the file has a table is what the file already says")
+    let f = teditconv.apply_value(d, "server", tomlread.parse("host = \"h\"\n")!,
+                                  teditfmt.defaults())!
+    test.assert(list.len(teditdoc.edits(f)) == 0)
+
+@test
+fn test_a_subtree_that_is_absent_is_added_and_one_that_differs_is_rewritten() [io]
+    let d = parsed("# the server\n[server]\nhost = \"h\"  # dev\n")
+    let want = tomlread.parse("host = \"h\"\nport = 8080\n\n[extra.deep]\nx = 1\n")!
+
+    test.case("value_diff names one path per addition and not one per entry under it")
+    match teditconv.value_diff(d, "server", want)
+        Err(_) => test.assert(false)
+        Ok(ps) =>
+            test.assert(list.len(ps) == 2)
+            test.assert(ps[0] == "server.port")
+            test.assert(ps[1] == "server.extra")
+
+    let d2 = teditconv.apply_value(d, "server", want, teditfmt.manifest_policy())!
+
+    test.case("the entry that did not change kept its comment and its bytes")
+    test.assert(str.contains(teditdoc.render(d2), "host = \"h\"  # dev"))
+    test.assert(str.contains(teditdoc.render(d2), "# the server"))
+
+    test.case("an absent sub-table was written as a header, two levels of it in one")
+    test.assert(str.contains(teditdoc.render(d2), "[server.extra.deep]"))
+    test.assert(teditdoc.int_at(d2, "server.extra.deep.x") == Some(1))
+    test.assert(teditdoc.contains(d2, "server.extra"))
+    test.assert(teditdoc.int_at(d2, "server.port") == Some(8080))
+
+    test.case("and the document's tree is the file's, not one the bytes only look like")
+    test.assert(list.len(tomlnode.keys(teditconv.to_value(d2)!)) == 1)
+    test.assert(list.len(teditdoc.keys_of(d2, "server")) == 3)
+
+    test.case("replace_value is the same call plus the deletions")
+    let partial = tomlread.parse("port = 9090\n")!
+    let d3 = teditconv.replace_value(d, "server", partial, teditfmt.defaults())!
+    test.assert(not teditdoc.contains(d3, "server.host"))
+    test.assert(teditdoc.int_at(d3, "server.port") == Some(9090))
+
+    test.case("and a scalar replace is a plain rewrite with nothing to prune")
+    let e = parsed("port = 8080\nhost = \"h\"\n")
+    let e2 = teditconv.replace_value(e, "port", tomlread.parse_value("9090")!,
+                                     teditfmt.defaults())!
+    test.assert(teditdoc.str_at(e2, "host") == Some("h"))
+
+@test
+fn test_a_value_the_reader_refuses_is_refused_at_the_crossing_with_a_position() [io]
+    test.case("an impossible date: parsed leniently, read strictly, answered here")
+    let d = parsed("t = 2021-02-30\n")
+    match teditconv.to_value(d)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "2021-02-30"))
+
+    test.case("and the same value inside an array and inside a table")
+    match teditconv.to_value(parsed("xs = [2021-02-30]\n"))
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    match teditconv.to_value(parsed("[a]\nx = 2021-02-30\n"))
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("value_eq is false for a document whose own value refuses")
+    test.assert(not teditconv.value_eq(d, tomlread.parse_value("1")!))
+
+@test
+fn test_a_difference_the_tree_does_not_carry_is_not_one_apply_would_make() [io]
+    let d = parsed("a = 1\nb = 2\n")
+    let want = tomlread.parse("a = 1\n")!
+
+    test.case("an entry the tree does not carry is not in the diff")
+    match teditconv.value_diff(d, "", want)
+        Err(_) => test.assert(false)
+        Ok(ps) => test.assert(list.len(ps) == 0)
+
+    test.case("but the document does not hold the tree's data, and that is the other question")
+    test.assert(not teditconv.value_eq(d, want))
+
+    test.case("an entry the tree has and the document does not is one path")
+    match teditconv.value_diff(d, "", tomlread.parse("a = 1\nc = 3\n")!)
+        Err(_) => test.assert(false)
+        Ok(ps) =>
+            test.assert(list.len(ps) == 1)
+            test.assert(ps[0] == "c")
+
+    test.case("a path the document does not have is the whole subtree, one path")
+    match teditconv.value_diff(d, "absent", want)
+        Err(_) => test.assert(false)
+        Ok(ps) =>
+            test.assert(list.len(ps) == 1)
+            test.assert(ps[0] == "absent")
+
+    test.case("a nested table the tree carries less of is not equal either")
+    let e = parsed("c = { x = 1, y = 2 }\n")
+    test.assert(not teditconv.value_eq(e, tomlread.parse("c = { x = 1 }\n")!))
+
+    test.case("and a value that differs is one path, not a walk")
+    test.assert(not teditconv.value_eq(e, tomlread.parse("c = { x = 9, y = 2 }\n")!))
+
+@test
+fn test_from_value_spells_the_tree_the_policys_way() [io]
+    test.case("an empty table at the root is a file of one newline")
+    test.assert(teditdoc.render(teditconv.from_value(tomlnode.empty_table(),
+                                                     teditfmt.defaults())!) == "\n")
+
+    test.case("a table under the inline style is one line, spaced the policy's way")
+    let v = tomlread.parse("a = { x = 1 }\n")!
+    test.assert(teditdoc.render(teditconv.from_value(v, inline_policy(true))!) == "a = { x = 1 }\n")
+    test.assert(teditdoc.render(teditconv.from_value(v, inline_policy(false))!) == "a = {x = 1}\n")
+
+    test.case("and an empty one is two characters or four")
+    let t = tomlread.parse("a = {}\n")!
+    test.assert(teditdoc.render(teditconv.from_value(t, inline_policy(true))!) == "a = {  }\n")
+    test.assert(teditdoc.render(teditconv.from_value(t, inline_policy(false))!) == "a = {}\n")
+
+    test.case("an array of tables is blocks under a header style and one line under the inline one")
+    let at = tomlread.parse("[[bin]]\nname = \"x\"\n")!
+    test.assert(str.contains(teditdoc.render(teditconv.from_value(at, teditfmt.defaults())!), "[[bin]]"))
+    test.assert(str.contains(teditdoc.render(teditconv.from_value(at, inline_policy(true))!), "bin = ["))
+
+    test.case("an array with nothing in it is never blocks")
+    let xs = tomlread.parse("xs = []\n")!
+    test.assert(str.contains(teditdoc.render(teditconv.from_value(xs, teditfmt.defaults())!), "xs = []"))
+
+    test.case("and an array breaks over a line when the policy says how long is too long")
+    let two = tomlread.parse("xs = [1, 2]\n")!
+    test.assert(str.contains(teditdoc.render(teditconv.from_value(two, wrapping_policy(1))!), "[\n"))
+    test.assert(teditdoc.render(teditconv.from_value(two, teditfmt.defaults())!) == "xs = [1, 2]\n")
+
+    test.case("a tree whose root is not a table has no document spelling at all")
+    match teditconv.from_value(tomlread.parse_value("42")!, teditfmt.defaults())
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.contains(e.message(), "the root"))

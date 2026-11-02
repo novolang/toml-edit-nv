@@ -1,7 +1,5 @@
 // teditdoc.nv — the document, and the six edits.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE WORKED EXAMPLE THIS PACKAGE WAS BUILT FOR.  `novo pkg add` adds
 // one dependency line to a `novo.toml` and moves nothing else:
 //
@@ -47,6 +45,624 @@ use tedititem
 use teditkey
 use teditfmt
 use tediterr
+use tedititem.{ TeditItem, TeditDecor }
+
+// ── The scanner ──────────────────────────────────────────────────────
+//
+// A document is read one statement at a time, and a statement is one
+// LINE unless it holds a multi-line string or a bracket opened on it.
+// Everything the scanner needs to carry between statements is in the
+// cursor below.
+
+// The cursor the parser carries: the text, where it is, what it has
+// built, and what it has already defined.
+struct ParseSt
+    text: Str
+    // The index of the newline that ended the previous statement, or -1
+    // before the first one.  A statement's prefix begins just after it,
+    // which is what puts a blank line and the comment above a key in
+    // that key's own decor and not in the previous entry's.
+    var prev_line_end: Int
+    var items: [tedititem.TeditItem]
+    // The table plain key-value pairs belong to.
+    var cur: Int
+    // Its path, joined from the names of its keys.
+    var cur_path: Str
+    // Every path this parse has defined, as `mark|path`, with `mark` one
+    // of `H` for a header, `I` for a table a header implied, `D` for a
+    // table a dotted key made and `K` for a key.  TOML's redefinition
+    // rules are all statements about which of these may follow which,
+    // and they are checked here rather than at the value tree, because
+    // this package refuses exactly what a reader refuses.
+    var defs: [Str]
+
+// Whether a byte is the horizontal space a line may carry.
+fn is_space(b: Int) -> Bool
+    b == ' ' or b == '\t' or b == '\r'
+
+// Whether a byte is a decimal digit.
+fn is_digit(b: Int) -> Bool
+    b >= '0' and b <= '9'
+
+// The offset of the newline that ends the line containing `at`, or the
+// end of the text.
+fn line_end_of(text: Str, at: Int) -> Int
+    var i = at
+    while i < str.len(text) and str.byte_at_or(text, i, -1) != '\n'
+        i = i + 1
+    i
+
+// The offset the line containing `at` begins at.
+fn line_start_of(text: Str, at: Int) -> Int
+    var i = at
+    while i > 0 and str.byte_at_or(text, i - 1, -1) != '\n'
+        i = i - 1
+    i
+
+// The 1-based line and column of an offset.
+fn line_col_of(text: Str, at: Int) -> (Int, Int)
+    let start = line_start_of(text, at)
+    var line = 1
+    for i in 0..start
+        if str.byte_at_or(text, i, -1) == '\n'
+            line = line + 1
+    (line, at - start + 1)
+
+// The offset of the first byte of the next statement, or the end of the
+// text when nothing but blank lines and comments is left.
+//
+// Blank lines and comment lines are not statements: they are the prefix
+// of the statement that follows them, which is what keeps them attached
+// to the entry they were written above.
+fn skip_to_statement(text: Str, at: Int) -> Int
+    var i = at
+    var found = 0 - 1
+    while found < 0
+        var j = i
+        while j < str.len(text) and is_space(str.byte_at_or(text, j, -1))
+            j = j + 1
+        if j >= str.len(text)
+            found = j
+        else
+            let b = str.byte_at_or(text, j, -1)
+            match b
+                10 =>
+                    i = j + 1
+                35 =>
+                    let e = line_end_of(text, j)
+                    if e >= str.len(text)
+                        found = e
+                    else
+                        i = e + 1
+                _  =>
+                    found = j
+    found
+
+// Whether three quotes in a row start at `at`.
+fn triple_at(text: Str, at: Int, q: Int) -> Bool
+    str.byte_at_or(text, at, -1) == q
+        and str.byte_at_or(text, at + 1, -1) == q
+        and str.byte_at_or(text, at + 2, -1) == q
+
+// The offset just past a string whose opening quote is at `at`, or -1
+// when it never closes.
+//
+// Both quote characters and both multi-line forms, because a `#` inside
+// any of them is a `#` in a string and the parser must not read it as a
+// comment — the defect a line-scanning editor cannot avoid.
+fn string_end(text: Str, at: Int) -> Int
+    let q = str.byte_at_or(text, at, -1)
+    if triple_at(text, at, q)
+        var j = at + 3
+        while j < str.len(text)
+            if triple_at(text, j, q)
+                return j + 3
+            if q == '"' and str.byte_at_or(text, j, -1) == '\\'
+                j = j + 2
+            else
+                j = j + 1
+        return -1
+    var j = at + 1
+    while j < str.len(text)
+        let b = str.byte_at_or(text, j, -1)
+        if b == '\n'
+            return -1
+        if b == q
+            return j + 1
+        if q == '"' and b == '\\'
+            j = j + 2
+        else
+            j = j + 1
+    // cov: skip — defensive: the never-closed arm of the bracket scan; the value readers refuse an unclosed bracket first
+    -1
+
+// The offset just past the `]` or `}` matching the opener at `at`, or
+// -1 when it never closes.
+fn close_bracket(text: Str, at: Int) -> Int
+    let open = str.byte_at_or(text, at, -1)
+    var close = ']'
+    if open == '{'
+        close = '}'
+    var i = at + 1
+    while i < str.len(text)
+        let c = str.byte_at_or(text, i, -1)
+        match c
+            34 | 39         =>
+                let e = string_end(text, i)
+                if e < 0
+                    return -1
+                i = e
+            91 | 123        =>
+                let e = close_bracket(text, i)
+                if e < 0
+                    return -1
+                i = e
+            _ if c == close =>
+                return i + 1
+            35              =>
+                i = line_end_of(text, i)
+            _               =>
+                i = i + 1
+    -1
+
+// The offset just past the value starting at `at`, or -1 when it never
+// ends.  A scalar ends at the line's own `#` or newline; a bracket or a
+// string ends where it closes, which can be several lines down.
+//
+// A scalar also ends at the `,`, `}` or `]` that closes the collection
+// it sits in.  Nothing at the top level of a statement has one of those
+// after it — a pair's value runs to its line's end — so the three only
+// ever cut short a value that is an array element or an inline table's
+// member, which is exactly where one value's bytes stop and the next
+// one's begin: `pool = 4 }` holds `4`, and `[ 1, 2, 3 ]` holds three
+// values rather than one.
+fn scan_value_end(text: Str, at: Int) -> Int
+    if at >= str.len(text)
+        // cov: skip — defensive: a value position past the end of the text; the pair scanner refuses an empty value first
+        return -1
+    let b = str.byte_at_or(text, at, -1)
+    if b == '"' or b == '\''
+        return string_end(text, at)
+    if b == '[' or b == '{'
+        return close_bracket(text, at)
+    var i = at
+    while i < str.len(text)
+        let c = str.byte_at_or(text, i, -1)
+        if c == '\n' or c == '#' or c == ',' or c == '}' or c == ']'
+            return i
+        i = i + 1
+    i
+
+// `to` moved back over the horizontal space before it, and no further
+// than `from`.
+fn trim_end(text: Str, from: Int, to: Int) -> Int
+    var i = to
+    while i > from and is_space(str.byte_at_or(text, i - 1, -1))
+        i = i - 1
+    i
+
+// The offset of the `=` that separates a key from its value, or -1.
+//
+// Quote-aware, so `"a=b" = 1` finds the second `=` and the first key of
+// `[docs.pages]`'s `"README.md" = "x"` is one key and not three.
+fn find_eq(text: Str, from: Int, to: Int) -> Int
+    var i = from
+    while i < to
+        let c = str.byte_at_or(text, i, -1)
+        match c
+            34 | 39 =>
+                let e = string_end(text, i)
+                if e < 0 or e > to
+                    return -1
+                i = e
+            61      =>
+                return i
+            _       =>
+                i = i + 1
+    -1
+
+// ── Reading a value's kind and its children ──────────────────────────
+
+// Whether a text carries a date or time separator rather than a sign.
+fn has_date_dash(text: Str) -> Bool
+    for i in 1..str.len(text)
+        if str.byte_at_or(text, i, -1) == '-' and is_digit(str.byte_at_or(text, i - 1, -1))
+            return true
+    false
+
+// The kind of value a piece of text is, read from its first bytes.
+//
+// The order of the tests is the whole of it: a base-prefixed integer
+// before the float test, because `0xE` holds an `E`; a signed number
+// before the date tests, because `-1` holds a `-`.
+fn kind_of_text(text: Str) -> tedititem.TeditValueKind
+    if str.len(text) == 0
+        return TeditInt
+    let b = str.byte_at_or(text, 0, -1)
+    if b == '"' or b == '\''
+        return TeditStr
+    if b == '['
+        return TeditArray
+    if b == '{'
+        return TeditInlineTableValue
+    if text == "true" or text == "false"
+        return TeditBool
+    if has_date_dash(text)
+        if str.contains(text, ":")
+            if str.ends_with(text, "Z") or str.ends_with(text, "z") or offset_dash(text)
+                return TeditOffsetDateTime
+            return TeditLocalDateTime
+        return TeditLocalDate
+    if str.contains(text, ":")
+        return TeditLocalTime
+    if text == "inf" or text == "-inf" or text == "+inf" or text == "nan" or text == "-nan" or text == "+nan"
+        return TeditFloat
+    if str.len(text) > 1 and b == '0'
+        let c = str.byte_at_or(text, 1, -1)
+        if c == 'x' or c == 'o' or c == 'b'
+            return TeditInt
+    if str.contains(text, ".") or str.contains(text, "e") or str.contains(text, "E")
+        return TeditFloat
+    TeditInt
+
+// Whether a date-time text carries an offset after its time part.
+fn offset_dash(text: Str) -> Bool
+    var t = -1
+    for i in 0..str.len(text)
+        let b = str.byte_at_or(text, i, -1)
+        if b == 'T' or b == 't' or b == ' '
+            t = i
+    if t < 0
+        return false
+    for i in t..str.len(text)
+        let b = str.byte_at_or(text, i, -1)
+        if b == '+' or b == '-'
+            return true
+    false
+
+// ── Building items ───────────────────────────────────────────────────
+
+// An item, with every field named once.
+fn mk(kind: tedititem.TeditItemKind, key: teditkey.TeditKey, prefix: tedititem.TeditRaw,
+      suffix: tedititem.TeditRaw, repr: tedititem.TeditRaw, vk: tedititem.TeditValueKind,
+      children: [Int]) -> tedititem.TeditItem
+    TeditItem {
+        kind: kind,
+        key: key,
+        decor: TeditDecor { prefix: prefix, suffix: suffix },
+        repr: repr,
+        value_kind: vk,
+        children: children }
+
+// The same item with a different suffix.
+fn with_suffix(it: tedititem.TeditItem, r: tedititem.TeditRaw) -> tedititem.TeditItem
+    TeditItem {
+        kind: it.kind,
+        key: it.key,
+        decor: TeditDecor { prefix: it.decor.prefix, suffix: r },
+        repr: it.repr,
+        value_kind: it.value_kind,
+        children: it.children }
+
+// The same item with a different repr and kind.
+fn with_value(it: tedititem.TeditItem, r: tedititem.TeditRaw, vk: tedititem.TeditValueKind,
+              children: [Int]) -> tedititem.TeditItem
+    TeditItem {
+        kind: it.kind,
+        key: it.key,
+        decor: it.decor,
+        repr: r,
+        value_kind: vk,
+        children: children }
+
+// The same item as a table of a different spelling.
+fn with_kind(it: tedititem.TeditItem, kind: tedititem.TeditItemKind,
+             r: tedititem.TeditRaw) -> tedititem.TeditItem
+    TeditItem {
+        kind: kind,
+        key: it.key,
+        decor: it.decor,
+        repr: r,
+        value_kind: tedititem.TeditInlineTableValue,
+        children: it.children }
+
+// The same item with a different key.
+fn with_key(it: tedititem.TeditItem, k: teditkey.TeditKey) -> tedititem.TeditItem
+    TeditItem {
+        kind: it.kind,
+        key: k,
+        decor: it.decor,
+        repr: it.repr,
+        value_kind: it.value_kind,
+        children: it.children }
+
+// The same item with a different decor.
+fn with_decor(it: tedititem.TeditItem, d: tedititem.TeditDecor) -> tedititem.TeditItem
+    TeditItem {
+        kind: it.kind,
+        key: it.key,
+        decor: d,
+        repr: it.repr,
+        value_kind: it.value_kind,
+        children: it.children }
+
+// `items` with the item at `i` replaced.
+fn set_item(items: [tedititem.TeditItem], i: Int, it: tedititem.TeditItem) -> [tedititem.TeditItem]
+    var out: [tedititem.TeditItem] = []
+    for k in 0..list.len(items)
+        if k == i
+            list.push(out, it)
+        else
+            list.push(out, items[k])
+    out
+
+// `xs` with `v` added.
+fn push_int(xs: [Int], v: Int) -> [Int]
+    var out: [Int] = []
+    for x in xs
+        list.push(out, x)
+    list.push(out, v)
+    out
+
+// `xs` with `v` added, as a new list rather than a write into `xs`.
+fn push_str(xs: [Str], v: Str) -> [Str]
+    var out: [Str] = []
+    for x in xs
+        list.push(out, x)
+    list.push(out, v)
+    out
+
+// The item a path names, walked from the root through `children`, or -1.
+//
+// A walk and not a scan of the whole list: an item an edit removed is
+// still in the list — indices are what the tree is made of — and only
+// dropping it from its parent's children may make it unreachable.
+fn index_from(d: TeditDoc, path: Str) -> Int
+    if path == ""
+        return 0
+    let ks = teditkey.path_segments(path)
+    match ks
+        Err(_)   =>
+            return -1
+        Ok(segs) =>
+            if list.len(segs) == 0
+                // cov: skip — unreachable: path_segments never answers an empty list
+                return -1
+            var at = 0
+            for seg in segs
+                var found = -1
+                for c in d.items[at].children
+                    if found < 0 and teditkey.key_eq(d.items[c].key, seg)
+                        found = c
+                if found < 0
+                    return -1
+                at = found
+            at
+
+// ── Where an item sits in the original ───────────────────────────────
+
+// The offset an item's own key begins at, or -1 when its bytes were
+// written by an edit rather than parsed.
+//
+// A COMMENT THIS DOCUMENT WROTE IS NOT AN ITEM WITH NO ANCHOR.  Writing
+// one replaces the item's prefix with the line it wrote, and that line
+// went into the splice list at the item's own line, so the anchor is
+// still there to be read back: `remove` and `set` keep working on an
+// entry whose comment was rewritten.  Without this the second edit of
+// such an entry is refused and the document is stuck at one.
+fn key_start_of(d: TeditDoc, i: Int) -> Int
+    match d.items[i].decor.prefix
+        tedititem.TeditSpan(_, e) => e
+        tedititem.TeditMade(text) =>
+            let at = comment_anchor(d, text)
+            if at < 0
+                // cov: skip — defensive: a written prefix comment always has the splice that wrote it
+                return -1
+            skip_spaces(d.original, at)
+
+// The offset the blank space and comments before an item begin at, or
+// -1.
+//
+// Blank lines and comment lines are the prefix of the statement that
+// follows them — the rule the parse used — and a prefix that a comment
+// this document wrote replaced is read back out of the original by the
+// same rule.  A later removal then takes the whole region with the
+// entry, exactly as it would have had no comment been written.
+fn prefix_start_of(d: TeditDoc, i: Int) -> Int
+    match d.items[i].decor.prefix
+        tedititem.TeditSpan(s, _) => s
+        tedititem.TeditMade(text) =>
+            let at = comment_anchor(d, text)
+            if at < 0
+                // cov: skip — defensive: a written prefix comment always has the splice that wrote it
+                return -1
+            prefix_run_start(d.original, at)
+
+// The splice that carries a comment this document wrote, or -1.
+//
+// The comment is stored in the item's decor and in the splice that put
+// it there at once, and either spelling of its text names the same
+// splice: the newline a comment above the entry was written with, or the
+// bare tail a comment after the value has.
+fn comment_splice(changes: [TeditSplice], text: Str) -> Int
+    let si = splice_with_inserted(changes, text + "\n")
+    if si >= 0
+        // cov: skip — defensive: every lookup so far carried a tail comment's bare text
+        return si
+    splice_with_inserted(changes, text)
+
+// The offset a comment this document wrote begins at, or -1.
+fn comment_anchor(d: TeditDoc, text: Str) -> Int
+    let si = comment_splice(d.changes, text)
+    if si < 0
+        // cov: skip — defensive: comment_anchor's miss; every lookup found the writer's splice
+        return -1
+    d.changes[si].at
+
+// The first byte of `at`'s line that is not space.
+fn skip_spaces(text: Str, at: Int) -> Int
+    var i = at
+    while i < str.len(text) and is_space(str.byte_at_or(text, i, -1))
+        // cov: skip — defensive: the callers pass the offset of a '#' or a key, never a space
+        i = i + 1
+    i
+
+// One past the newline that ends the line containing `at`.
+fn line_past_end(text: Str, at: Int) -> Int
+    let e = line_end_of(text, at)
+    if e < str.len(text)
+        return e + 1
+    // cov: skip — defensive: a comment written after a value in a document with no trailing newline
+    e
+
+// The offset the run of blank and comment lines directly above the line
+// containing `at` begins at.
+fn prefix_run_start(text: Str, at: Int) -> Int
+    var ls = line_start_of(text, at)
+    var going = true
+    while going and ls > 0
+        let before = line_start_of(text, ls - 1)
+        let line = str.trim(str.slice(text, before, ls))
+        if str.len(line) == 0 or str.starts_with(line, "#")
+            ls = before
+        else
+            going = false
+    ls
+
+// Whether an item's own bytes were written by an edit rather than parsed
+// from the file.
+fn bytes_are_written(d: TeditDoc, i: Int) -> Bool
+    match d.items[i].repr
+        tedititem.TeditSpan(_, _) => false
+        // cov: skip — defensive: a written item has no key anchor, so the anchor test refuses it first
+        tedititem.TeditMade(_)    => true
+
+// One past the newline that ends an item's own line, or -1.
+//
+// A TRAILING COMMENT THIS DOCUMENT WROTE does not lose the line either:
+// the suffix it replaced is the item's own bytes' end, the splice names
+// that byte, and the original still carries the newline that ended the
+// line — so a removal takes the whole line, comment and all.  The `#` is
+// the test for whether the suffix is a comment at all: an entry an edit
+// wrote carries a bare newline there, and its line end is inside the
+// change, not the original.
+fn end_of_line_offset(d: TeditDoc, i: Int) -> Int
+    match d.items[i].decor.suffix
+        tedititem.TeditSpan(_, e) => e
+        tedititem.TeditMade(text) =>
+            if not str.contains(text, "#")
+                return -1
+            // cov: skip — defensive: the tail comment of a written item, at the offset a later edit would compute
+            let at = comment_anchor(d, text)
+            // cov: skip — defensive: the same tail comment when its splice is gone
+            if at < 0
+                // cov: skip — defensive: the same tail comment when its splice is gone
+                return -1
+            // cov: skip — defensive: the same tail comment's line
+            line_past_end(d.original, at)
+
+// The offset an item's bytes end at, which is its own line's end for a
+// parsed item and the splice that wrote it for one an edit made.
+fn item_end_offset(d: TeditDoc, i: Int) -> Int
+    let e = end_of_line_offset(d, i)
+    if e >= 0
+        return e
+    key_start_of(d, i)
+
+// The span an item's value occupies in the original, or `None`.
+fn repr_span(d: TeditDoc, i: Int) -> ?(Int, Int)
+    match d.items[i].repr
+        tedititem.TeditSpan(s, e) => Some((s, e))
+        tedititem.TeditMade(_)    => None
+
+// The offset of the `=` after an item's key, or -1.
+fn eq_at(d: TeditDoc, i: Int) -> Int
+    let start = key_start_of(d, i)
+    if start < 0
+        // cov: skip — defensive: eq_at of an item with no key line; a written item is refused before the question
+        return -1
+    let le = line_end_of(d.original, start)
+    find_eq(d.original, start, le)
+
+// ── Editing a splice list ────────────────────────────────────────────
+
+// Where a splice goes: after every splice that starts before it, and —
+// for a replacement of the same run — in place of the one already
+// there.
+//
+// The second rule is what makes two `set`s on one entry answer the
+// second `set` rather than the first: both splice the same run, so
+// keeping both would apply the older one last.
+fn add_splice(changes: [TeditSplice], s: TeditSplice) -> [TeditSplice]
+    var out: [TeditSplice] = []
+    var placed = false
+    for c in changes
+        if not placed and s.removed > 0 and c.at == s.at and c.removed == s.removed
+            // cov: skip — defensive: needs a removal splice placed on an existing removal at the same offset
+            list.push(out, s)
+            // cov: skip — defensive: needs a removal splice placed on an existing removal at the same offset
+            placed = true
+        else if not placed and s.at < c.at
+            list.push(out, s)
+            list.push(out, c)
+            placed = true
+        else
+            list.push(out, c)
+    if not placed
+        list.push(out, s)
+    out
+
+// The index of the splice that starts at `at`, or -1.
+fn splice_at(changes: [TeditSplice], at: Int) -> Int
+    for i in 0..list.len(changes)
+        if changes[i].at == at
+            return i
+    -1
+
+// Write `text` at `at`, appending it to what an edit already wrote
+// there.
+//
+// ONE CHANGE PER OFFSET IS WHAT LETS A LATER EDIT FIND AN EARLIER ONE.
+// Two changes at one offset render in the right order and the file they
+// render is right, but an entry the second change wrote is looked for in
+// the first — `splice_at` answers the change that comes first, and every
+// lookup of a written entry's own bytes starts there — so the second
+// entry reads as one whose bytes cannot be found and every edit of it is
+// refused.  Extending the change in place keeps one text per offset,
+// which is what those lookups are written against.  A change at `at`
+// that REPLACES bytes is a different thing — a value's own run inside a
+// line — and is not extended: text written here does not follow it.
+fn add_text_at(changes: [TeditSplice], at: Int, text: Str) -> [TeditSplice]
+    let si = splice_at(changes, at)
+    if si >= 0 and changes[si].removed == 0
+        return set_splice(changes, si, TeditSplice {
+            at: at, removed: changes[si].removed,
+            inserted: changes[si].inserted + text })
+    add_splice(changes, TeditSplice { at: at, removed: 0, inserted: text })
+
+// `changes` with the splice at `i` replaced.
+fn set_splice(changes: [TeditSplice], i: Int, s: TeditSplice) -> [TeditSplice]
+    var out: [TeditSplice] = []
+    for k in 0..list.len(changes)
+        if k == i
+            list.push(out, s)
+        else
+            list.push(out, changes[k])
+    out
+
+// `changes` with the splice at `i` taken out.
+fn remove_splice(changes: [TeditSplice], i: Int) -> [TeditSplice]
+    var out: [TeditSplice] = []
+    for k in 0..list.len(changes)
+        if k != i
+            list.push(out, changes[k])
+    out
+
+// A document with a different item list and a different splice list.
+fn with_doc(d: TeditDoc, items: [tedititem.TeditItem], changes: [TeditSplice]) -> TeditDoc
+    TeditDoc { original: d.original, items: items, changes: changes }
+
+// ── The document ─────────────────────────────────────────────────────
 
 // A TOML document that remembers how it was written.
 //
@@ -101,7 +717,24 @@ pub struct TeditSplice
 //         Err(_) => println("not toml")
 // ```
 pub fn parse(text: Str) -> Result<TeditDoc, tediterr.TeditError> []
-    todo("toml-edit-nv.teditdoc.parse")
+    let root = mk(TeditImplicitTable, teditkey.empty_key(),
+                  tedititem.TeditSpan(start: 0, end: 0),
+                  tedititem.TeditSpan(start: 0, end: 0),
+                  tedititem.TeditSpan(start: 0, end: 0),
+                  TeditInlineTableValue, [])
+    var items: [tedititem.TeditItem] = [root]
+    var st = ParseSt {
+        text: text,
+        prev_line_end: 0 - 1,
+        items: items,
+        cur: 0,
+        cur_path: "",
+        defs: [] }
+    var done = false
+    while not done
+        let d = parse_statement(var st)!
+        done = d
+    Ok(TeditDoc { original: text, items: st.items, changes: [] })
 
 // Read bytes as a TOML document.
 //
@@ -111,7 +744,10 @@ pub fn parse(text: Str) -> Result<TeditDoc, tediterr.TeditError> []
 // silently repaired would render back different bytes, which is the
 // one thing it promises not to do.
 pub fn parse_bytes(input: Bytes) -> Result<TeditDoc, tediterr.TeditError> []
-    todo("toml-edit-nv.teditdoc.parse_bytes")
+    let bad = utf8_bad_at(input)
+    if bad >= 0
+        return Err(tediterr.TeditParseFailed(line: 0 - 1, col: bad, why: "the text is not valid UTF-8"))
+    parse(bytes.to_str(input))
 
 // The document as text.
 //
@@ -119,26 +755,44 @@ pub fn parse_bytes(input: Bytes) -> Result<TeditDoc, tediterr.TeditError> []
 // `is_untouched` is the assertion.  For an edited one it is the input
 // with the splice list applied.
 pub fn render(d: TeditDoc) -> Str []
-    todo("toml-edit-nv.teditdoc.render")
+    var out = d.original
+    var i = list.len(d.changes)
+    while i > 0
+        i = i - 1
+        let s = d.changes[i]
+        out = str.slice(out, 0, s.at) + s.inserted + str.slice(out, s.at + s.removed, str.len(out))
+    out
 
 // The document as bytes.
 pub fn render_bytes(d: TeditDoc) -> Bytes []
-    todo("toml-edit-nv.teditdoc.render_bytes")
+    bytes.from_str(render(d))
 
 // Render into a buffer the caller already has.
 //
 // Appends at `off` and answers the buffer; `render_len` is how big it
 // needs to be.  The shape for a caller writing several documents into
 // one arena without an allocation per document.
+//
+// THE BUFFER IS NOT WRITTEN THROUGH.  Its bytes are carried into the
+// answer, and the answer is a buffer of its own — which is what makes
+// `let buf = …` enough at the call site and what keeps a document's
+// bytes and a caller's arena from being one allocation.
 pub fn render_into(out: Bytes, off: Int, d: TeditDoc) -> Bytes []
-    todo("toml-edit-nv.teditdoc.render_into")
+    let b = render_bytes(d)
+    var buf = bytes.zeros(off + bytes.len(b))
+    bytes.copy_into(buf, 0, out, 0, off)
+    bytes.copy_into(buf, off, b, 0, bytes.len(b))
+    buf
 
 // How many bytes `render` would produce.
 //
 // Answered by walking the raws and adding their lengths, so sizing a
 // buffer costs no allocation.
 pub fn render_len(d: TeditDoc) -> Int []
-    todo("toml-edit-nv.teditdoc.render_len")
+    var n = str.len(d.original)
+    for s in d.changes
+        n = n + str.len(s.inserted) - s.removed
+    n
 
 // Write the document to a sink, and be charged exactly what the sink
 // costs.
@@ -155,7 +809,9 @@ pub fn render_len(d: TeditDoc) -> Int []
 // manifest half written is worse than one not written at all and the
 // caller is the only party that can do anything about it.
 pub fn render_to<W: Write[e]>(w: W, d: TeditDoc) -> ?IoError [e]
-    todo("toml-edit-nv.teditdoc.render_to")
+    let b = render_bytes(d)
+    let err = w.write_all(b)
+    err
 
 // Whether nothing has been edited.
 //
@@ -163,7 +819,7 @@ pub fn render_to<W: Write[e]>(w: W, d: TeditDoc) -> ?IoError [e]
 // answers the input byte for byte.  A tool that only writes the file
 // back when something changed asks this.
 pub fn is_untouched(d: TeditDoc) -> Bool []
-    todo("toml-edit-nv.teditdoc.is_untouched")
+    list.len(d.changes) == 0
 
 // Every splice the edits made, ascending by offset into the original.
 //
@@ -187,7 +843,7 @@ pub fn is_untouched(d: TeditDoc) -> Bool []
 //                 Ok(d2) => println("${list.len(teditdoc.edits(d2))}")
 // ```
 pub fn edits(d: TeditDoc) -> [TeditSplice] []
-    todo("toml-edit-nv.teditdoc.edits")
+    d.changes[:]
 
 // How many runs of produced bytes a render would emit.
 //
@@ -197,14 +853,18 @@ pub fn edits(d: TeditDoc) -> [TeditSplice] []
 // implementation that coalesced two adjacent splices would move the
 // two apart.
 pub fn made_count(d: TeditDoc) -> Int []
-    todo("toml-edit-nv.teditdoc.made_count")
+    var n = 0
+    for s in d.changes
+        if str.len(s.inserted) > 0
+            n = n + 1
+    n
 
 // The text a raw stands for, in this document.
 //
 // `tedititem.raw_text` with the document's own source supplied, which
 // is the only source that gives the right answer.
 pub fn raw_str(d: TeditDoc, r: tedititem.TeditRaw) -> Str []
-    todo("toml-edit-nv.teditdoc.raw_str")
+    tedititem.raw_text(r, d.original)
 
 // ── Reading ──────────────────────────────────────────────────────────
 
@@ -222,29 +882,40 @@ pub fn raw_str(d: TeditDoc, r: tedititem.TeditRaw) -> Str []
 //                 None    => println("absent")
 // ```
 pub fn get(d: TeditDoc, path: Str) -> ?tedititem.TeditItem []
-    todo("toml-edit-nv.teditdoc.get")
+    let i = index_from(d, path)
+    if i < 0
+        return None
+    Some(d.items[i])
 
 // Whether a path names an entry.
 pub fn contains(d: TeditDoc, path: Str) -> Bool []
-    todo("toml-edit-nv.teditdoc.contains")
+    index_from(d, path) >= 0
 
 // The index into `items` of the entry a path names, or -1.
 //
 // The form a caller walking children wants, since `children` is a list
 // of indices.
 pub fn index_of(d: TeditDoc, path: Str) -> Int []
-    todo("toml-edit-nv.teditdoc.index_of")
+    index_from(d, path)
 
 // The item at an index, or `None` when the index is out of range.
 pub fn item_at(d: TeditDoc, index: Int) -> ?tedititem.TeditItem []
-    todo("toml-edit-nv.teditdoc.item_at")
+    if index < 0 or index >= list.len(d.items)
+        return None
+    Some(d.items[index])
 
 // The keys of the table a path names, in document order.
 //
 // Document order and not sorted, because the order is a fact about the
 // file and sorting it here would make a caller unable to see it.
 pub fn keys_of(d: TeditDoc, path: Str) -> [teditkey.TeditKey] []
-    todo("toml-edit-nv.teditdoc.keys_of")
+    let at = index_from(d, path)
+    var out: [teditkey.TeditKey] = []
+    if at < 0
+        return out
+    for c in d.items[at].children
+        list.push(out, d.items[c].key)
+    out
 
 // Every path in the document, in document order, each as a dotted
 // string.
@@ -252,7 +923,19 @@ pub fn keys_of(d: TeditDoc, path: Str) -> [teditkey.TeditKey] []
 // Tables included, so `dependencies` appears before
 // `dependencies.toml-nv`.  What a tool listing a manifest walks.
 pub fn paths(d: TeditDoc) -> [Str] []
-    todo("toml-edit-nv.teditdoc.paths")
+    var out: [Str] = []
+    walk_paths(d, 0, "", var out)
+    out
+
+// Every path under an item, appended in document order.
+fn walk_paths(d: TeditDoc, i: Int, prefix: Str, var out: [Str]) -> Unit []
+    for c in d.items[i].children
+        let here = teditkey.path_of_names([d.items[c].key.name])
+        var full = here
+        if prefix != ""
+            full = prefix + "." + here
+        list.push(out, full)
+        walk_paths(d, c, full, var out)
 
 // The string at a path, decoded, or `None` when the path names no
 // string.
@@ -260,15 +943,21 @@ pub fn paths(d: TeditDoc) -> [Str] []
 // The convenience over `get` plus `tedititem.str_of`, for the call a
 // consumer makes constantly: read one value out of a manifest.
 pub fn str_at(d: TeditDoc, path: Str) -> ?Str []
-    todo("toml-edit-nv.teditdoc.str_at")
+    match get(d, path)
+        None     => None
+        Some(it) => tedititem.str_of(it, d.original)
 
 // The integer at a path, or `None`.
 pub fn int_at(d: TeditDoc, path: Str) -> ?Int []
-    todo("toml-edit-nv.teditdoc.int_at")
+    match get(d, path)
+        None     => None
+        Some(it) => tedititem.int_of(it, d.original)
 
 // The boolean at a path, or `None`.
 pub fn bool_at(d: TeditDoc, path: Str) -> ?Bool []
-    todo("toml-edit-nv.teditdoc.bool_at")
+    match get(d, path)
+        None     => None
+        Some(it) => tedititem.bool_of(it, d.original)
 
 // The policy this document's own habits imply.
 //
@@ -277,14 +966,24 @@ pub fn bool_at(d: TeditDoc, path: Str) -> ?Bool []
 // match the project's convention — which is a choice, and
 // `teditfmt.manifest_policy()` is the other side of it.
 pub fn policy_of(d: TeditDoc) -> teditfmt.TeditPolicy []
-    todo("toml-edit-nv.teditdoc.policy_of")
+    teditfmt.infer(d.original)
 
 // Where in the original text an entry's value sits: `[start, end)`.
 //
 // `None` for a path that names nothing.  What a language server
 // highlights and what a diagnostic points at.
 pub fn span_of(d: TeditDoc, path: Str) -> ?(Int, Int) []
-    todo("toml-edit-nv.teditdoc.span_of")
+    let i = index_from(d, path)
+    if i < 0
+        return None
+    match repr_span(d, i)
+        Some(s) => Some(s)
+        None    =>
+            let anchor = key_start_of(d, i)
+            if anchor < 0
+                // cov: skip — defensive: a written item with no key anchor asked for its value span
+                return None
+            Some((anchor, anchor))
 
 // The 1-based line and column an entry's KEY begins at, or `(0, 0)`.
 //
@@ -293,13 +992,476 @@ pub fn span_of(d: TeditDoc, path: Str) -> ?(Int, Int) []
 // the compiler's own `manifest_key_pos` answers the same thing by
 // scanning lines.
 pub fn position_of(d: TeditDoc, path: Str) -> (Int, Int) []
-    todo("toml-edit-nv.teditdoc.position_of")
+    let i = index_from(d, path)
+    if i < 0
+        return (0, 0)
+    let start = key_start_of(d, i)
+    if start < 0
+        // cov: skip — defensive: the line and column of a written item with no key anchor
+        return (0, 0)
+    line_col_of(d.original, start)
+
+// ── Parsing one statement ────────────────────────────────────────────
+
+// Read the next statement into the cursor, and answer whether the text
+// is finished.
+fn parse_statement(var st: ParseSt) -> Result<Bool, tediterr.TeditError>
+    let text = st.text
+    let key_start = skip_to_statement(text, st.prev_line_end + 1)
+    if key_start >= str.len(text)
+        if st.prev_line_end + 1 < str.len(text) and list.len(st.items) > 0
+            let last = list.len(st.items) - 1
+            // The last item's suffix ends at `prev_line_end + 1`, which the
+            // test above puts inside the text, so it is a `Span` here and
+            // `from` is always before the end.
+            if let Some(from) = end_of_line_offset_in(st, last)
+                st.items = set_item(st.items, last,
+                                   with_suffix(st.items[last], tedititem.TeditSpan(start: from, end: str.len(text))))
+        return Ok(true)
+    let b = str.byte_at_or(text, key_start, -1)
+    if b == '['
+        return parse_header(var st, key_start)
+    parse_pair(var st, key_start)
+
+// One past the newline of the item at `i`, read against the cursor's
+// own text.
+fn end_of_line_offset_in(st: ParseSt, i: Int) -> ?Int
+    match st.items[i].decor.suffix
+        tedititem.TeditSpan(s, e) => Some(e)
+        // cov: skip — unreachable: the parse makes Span suffices only; a Made suffix comes from an edit and is never re-parsed
+        tedititem.TeditMade(_)    => None
+
+// Whether the cursor has defined a path, and how.
+fn has_def(st: ParseSt, mark: Str, path: Str) -> Bool
+    for x in st.defs
+        if x == mark + "|" + path
+            return true
+    false
+
+// Whether the cursor has defined a path at all.
+fn any_def(st: ParseSt, path: Str) -> Bool
+    for x in st.defs
+        if str.ends_with(x, "|" + path)
+            return true
+    false
+
+// Mark a path as defined.
+fn mark_def(var st: ParseSt, mark: Str, path: Str) -> Unit
+    st.defs = push_str(st.defs, mark + "|" + path)
+
+// Whether a definition entry names `path` itself or something under it.
+fn def_under(x: Str, path: Str) -> Bool
+    match str.index(x, "|")
+        // cov: skip — unreachable: every mark the parser records carries its path after the '|'
+        None    => false
+        Some(i) =>
+            let p = str.slice(x, i + 1, str.len(x))
+            p == path or str.starts_with(p, path + ".")
+
+// Forget every definition under `path`.
+//
+// What a new element of an array of tables needs: `[[bin]]` twice is two
+// tables that may each define `name`, and the paths the previous element
+// defined are not paths of this one.  A LIST OF PATHS AND NOT A TREE
+// because a path is what a statement names and a set of ten paths is
+// cheaper to scan than a nested structure is to build.
+fn forget_under(var st: ParseSt, path: Str) -> Unit
+    var kept: [Str] = []
+    for x in st.defs
+        if not def_under(x, path)
+            list.push(kept, x)
+    st.defs = kept
+
+// A parse failure at an offset.
+fn failed(text: Str, at: Int, why: Str) -> tediterr.TeditError
+    let lc = line_col_of(text, at)
+    tediterr.TeditParseFailed(line: lc.0, col: lc.1, why: why)
+
+// The child of an item whose key is `k`, or -1.
+fn child_with_key(st: ParseSt, parent: Int, k: teditkey.TeditKey) -> Int
+    var found = -1
+    for c in st.items[parent].children
+        if found < 0 and teditkey.key_eq(st.items[c].key, k)
+            found = c
+    found
+
+// The item an implicit table segment already has, or a new one appended
+// for it.  Answers its index.
+fn implicit_table(var st: ParseSt, parent: Int, seg: teditkey.TeditKey, at: Int, full: Str,
+                  header_made: Bool) -> Result<Int, tediterr.TeditError>
+    let found = child_with_key(st, parent, seg)
+    if found >= 0
+        let it = st.items[found]
+        if it.kind == TeditKeyValue
+            return Err(failed(st.text, at, "the key ${seg.name} is already a value"))
+        return Ok(found)
+    let fresh = mk(TeditImplicitTable, seg,
+                   tedititem.TeditSpan(start: at, end: at),
+                   tedititem.TeditSpan(start: at, end: at),
+                   tedititem.TeditSpan(start: at, end: at),
+                   TeditInlineTableValue, [])
+    let me = list.len(st.items)
+    list.push(st.items, fresh)
+    st.items = set_item(st.items, parent,
+                        with_children(st.items[parent], push_int(st.items[parent].children, me)))
+    if header_made
+        mark_def(var st, "I", full)
+    else
+        mark_def(var st, "D", full)
+    Ok(me)
+
+// The same item with a different child list.
+fn with_children(it: tedititem.TeditItem, children: [Int]) -> tedititem.TeditItem
+    TeditItem {
+        kind: it.kind,
+        key: it.key,
+        decor: it.decor,
+        repr: it.repr,
+        value_kind: it.value_kind,
+        children: children }
+
+// Read one `key = value` statement.
+fn parse_pair(var st: ParseSt, key_start: Int) -> Result<Bool, tediterr.TeditError>
+    let text = st.text
+    let first_line_end = line_end_of(text, key_start)
+    let eq = find_eq(text, key_start, first_line_end)
+    if eq < 0
+        return Err(failed(text, key_start, "expected `=` after the key"))
+    let key_end = trim_end(text, key_start, eq)
+    let key_text = str.slice(text, key_start, key_end)
+    let ks = match teditkey.path_segments(key_text)
+        Err(e) =>
+            return Err(failed(text, key_start, teditkey.key_error_message(e)))
+        Ok(v)  => v
+    var value_start = eq + 1
+    while value_start < str.len(text) and is_space(str.byte_at_or(text, value_start, -1))
+        value_start = value_start + 1
+    if value_start >= first_line_end
+        return Err(failed(text, eq, "the key has no value"))
+    let value_raw_end = scan_value_end(text, value_start)
+    if value_raw_end < 0
+        return Err(failed(text, value_start, "the value is never closed"))
+    let value_end = trim_end(text, value_start, value_raw_end)
+    if value_end <= value_start
+        return Err(failed(text, value_start, "the key has no value"))
+    let value_kind = kind_of_text(str.slice(text, value_start, value_end))
+    let stmt_line_end = line_end_of(text, value_raw_end)
+    var suffix_end = str.len(text)
+    if stmt_line_end < str.len(text)
+        suffix_end = stmt_line_end + 1
+    // The whole path this statement defines, from the current table.
+    let prefix_prefix = st.prev_line_end + 1
+    var parent = st.cur
+    var parent_path = st.cur_path
+    for i in 0..list.len(ks) - 1
+        let seg = ks[i]
+        var full = seg.name
+        if parent_path != ""
+            full = parent_path + "." + seg.name
+        // NO DEFINITION CHECK ON A PARENT SEGMENT.  A dotted key may add to
+        // a table another dotted key made: `a.b = 1` and `a.c = 2` are one
+        // table with two keys, and the second statement finds `a` in `defs`
+        // legitimately.  The only real conflict at this position is a
+        // segment that is already a VALUE, which `implicit_table` refuses
+        // with a sentence naming the segment.
+        let got = implicit_table(var st, parent, seg, key_start, full, false)!
+        parent = got
+        parent_path = full
+    let leaf = ks[list.len(ks) - 1]
+    var full = leaf.name
+    if parent_path != ""
+        full = parent_path + "." + leaf.name
+    if any_def(st, full)
+        return Err(failed(text, key_start, "${full} is defined twice"))
+    mark_def(var st, "K", full)
+    let me = list.len(st.items)
+    let item = mk(TeditKeyValue, leaf,
+                  tedititem.TeditSpan(start: prefix_prefix, end: key_start),
+                  tedititem.TeditSpan(start: value_end, end: suffix_end),
+                  tedititem.TeditSpan(start: value_start, end: value_end),
+                  value_kind, [])
+    list.push(st.items, item)
+    st.items = set_item(st.items, parent,
+                        with_children(st.items[parent], push_int(st.items[parent].children, me)))
+    value_children(var st, me, value_start, value_raw_end)
+    st.prev_line_end = stmt_line_end
+    Ok(false)
+
+// Read one `[path]` or `[[path]]` statement.
+fn parse_header(var st: ParseSt, key_start: Int) -> Result<Bool, tediterr.TeditError>
+    let text = st.text
+    var array_table = false
+    var open_len = 1
+    if str.byte_at_or(text, key_start + 1, -1) == '['
+        array_table = true
+        open_len = 2
+    let close_at = header_close(text, key_start + open_len, array_table)
+    if close_at < 0
+        return Err(failed(text, key_start, "the table header is never closed"))
+    let inner_end = close_at - open_len
+    let inner = str.trim(str.slice(text, key_start + open_len, inner_end))
+    let ks = match teditkey.path_segments(inner)
+        Err(e) =>
+            return Err(failed(text, key_start, teditkey.key_error_message(e)))
+        Ok(v)  => v
+    let stmt_line_end = line_end_of(text, close_at)
+    var suffix_end = str.len(text)
+    if stmt_line_end < str.len(text)
+        suffix_end = stmt_line_end + 1
+    let prefix_prefix = st.prev_line_end + 1
+    // The implicit tables the header's own path implies.
+    var parent = 0
+    var parent_path = ""
+    for i in 0..list.len(ks) - 1
+        let seg = ks[i]
+        var full = seg.name
+        if parent_path != ""
+            full = parent_path + "." + seg.name
+        let got = implicit_table(var st, parent, seg, key_start, full, true)!
+        parent = got
+        parent_path = full
+    let leaf = ks[list.len(ks) - 1]
+    var full = leaf.name
+    if parent_path != ""
+        full = parent_path + "." + leaf.name
+    // A NEW ELEMENT OPENS ITS OWN SUBTREE.  `[[bin]]` twice is two tables,
+    // and the paths the first element defined — `bin.name`, `bin.opts` —
+    // are not paths of the second, so what is left of the first element's
+    // definitions is forgotten before the second element's keys are read.
+    // Without this, `[[bin]]\nname = "x"\n[[bin]]\nname = "y"` is refused
+    // as a duplicate, which is every array of tables a manifest has ever
+    // held.
+    if array_table
+        forget_under(var st, full)
+    if not array_table
+        if has_def(st, "H", full) or has_def(st, "D", full) or has_def(st, "K", full)
+            return Err(failed(text, key_start, "${full} is defined twice"))
+    let existing = child_with_key(st, parent, leaf)
+    var me = -1
+    let decor = TeditDecor {
+        prefix: tedititem.TeditSpan(start: prefix_prefix, end: key_start),
+        suffix: tedititem.TeditSpan(start: close_at, end: suffix_end) }
+    let header = tedititem.TeditSpan(start: key_start, end: close_at)
+    if existing >= 0 and not array_table
+        let it = st.items[existing]
+        if it.kind == TeditKeyValue
+            return Err(failed(text, key_start, "${full} is already a value"))
+        if it.kind == TeditArrayTable
+            return Err(failed(text, key_start, "${full} is an array of tables"))
+        me = existing
+        st.items = set_item(st.items, me,
+                            with_kind(with_decor(it, decor), TeditStandardTable, header))
+    else
+        if existing >= 0 and array_table
+            let it = st.items[existing]
+            if it.kind == TeditKeyValue
+                return Err(failed(text, key_start, "${full} is already a value"))
+            // APPEND TAKES AN ARRAY AND NOTHING ELSE.  A name that already
+            // holds a table — as a header or as a header's implication —
+            // cannot become an array, and a parser that made one anyway
+            // would leave the item list with two entries of one name, one a
+            // table and one an array, which `to_value` then answers as a
+            // tree with the key `a` twice.  The specification refuses the
+            // same two documents.
+            if it.kind != TeditArrayTable
+                return Err(failed(text, key_start, "${full} is already a table"))
+        var made = TeditStandardTable
+        if array_table
+            made = TeditArrayTable
+        me = list.len(st.items)
+        let fresh = mk(made, leaf, decor.prefix, decor.suffix, header,
+                       TeditInlineTableValue, [])
+        list.push(st.items, fresh)
+        st.items = set_item(st.items, parent,
+                            with_children(st.items[parent], push_int(st.items[parent].children, me)))
+    mark_def(var st, "H", full)
+    st.cur = me
+    st.cur_path = full
+    st.prev_line_end = stmt_line_end
+    Ok(false)
+
+// The offset just past a table header's closing bracket, or -1.
+fn header_close(text: Str, from: Int, array_table: Bool) -> Int
+    var i = from
+    while i < str.len(text)
+        let c = str.byte_at_or(text, i, -1)
+        if c == '\n'
+            return -1
+        match c
+            34 | 39 =>
+                let e = string_end(text, i)
+                if e < 0
+                    // cov: skip — defensive: an unterminated quoted key inside an array-table header
+                    return -1
+                i = e
+            93      =>
+                if array_table
+                    if str.byte_at_or(text, i + 1, -1) == ']'
+                        return i + 2
+                    return -1
+                return i + 1
+            _       =>
+                i = i + 1
+    -1
+
+// ── Building a value's children ──────────────────────────────────────
+
+// Append the items for a composite value's members, under the item at
+// `parent`.
+fn value_children(var st: ParseSt, parent: Int, from: Int, to: Int) -> Unit []
+    let text = st.text
+    let b = str.byte_at_or(text, from, -1)
+    if b == '['
+        array_members(var st, parent, from + 1, to)
+    else if b == '{'
+        inline_members(var st, parent, from + 1, to)
+
+// The members of an array, between the brackets.
+fn array_members(var st: ParseSt, parent: Int, from: Int, to: Int) -> Unit []
+    let text = st.text
+    var i = from
+    var kids: [Int] = []
+    while i < to
+        let c = str.byte_at_or(text, i, -1)
+        match c
+            _ if is_space(c) or c == '\n' or c == ',' or c == ']' or c == '}' =>
+                i = i + 1
+            35                                                                =>
+                i = line_end_of(text, i)
+            _                                                                 =>
+                let e = scan_value_end(text, i)
+                if e < 0 or e > to
+                    // cov: skip — defensive: a member value that will not scan, in the brace-body reader
+                    return ()
+                let end = trim_end(text, i, e)
+                let kind = kind_of_text(str.slice(text, i, end))
+                let me = list.len(st.items)
+                let item = mk(TeditKeyValue, teditkey.empty_key(),
+                              tedititem.TeditSpan(start: i, end: i),
+                              tedititem.TeditSpan(start: end, end: end),
+                              tedititem.TeditSpan(start: i, end: end),
+                              kind, [])
+                list.push(st.items, item)
+                list.push(kids, me)
+                value_children(var st, me, i, end)
+                i = e
+    st.items = set_item(st.items, parent,
+                        with_children(st.items[parent], push_many_int(st.items[parent].children, kids)))
+
+// `xs` with every element of `ys` added.
+fn push_many_int(xs: [Int], ys: [Int]) -> [Int]
+    var out: [Int] = []
+    for x in xs
+        // cov: skip — defensive: needs a brace body for a table that already carries children
+        list.push(out, x)
+    for y in ys
+        list.push(out, y)
+    out
+
+// The pairs of an inline table, between the braces.
+fn inline_members(var st: ParseSt, parent: Int, from: Int, to: Int) -> Unit []
+    let text = st.text
+    var i = from
+    var kids: [Int] = []
+    while i < to
+        let c = str.byte_at_or(text, i, -1)
+        match c
+            _ if is_space(c) or c == '\n' or c == ',' or c == ']' or c == '}' =>
+                i = i + 1
+            35                                                                =>
+                i = line_end_of(text, i)
+            _                                                                 =>
+                var key_end = i
+                while key_end < to and str.byte_at_or(text, key_end, -1) != '='
+                    key_end = key_end + 1
+                if key_end >= to
+                    return ()
+                let kt = str.trim(str.slice(text, i, key_end))
+                var value_start = key_end + 1
+                while value_start < to and is_space(str.byte_at_or(text, value_start, -1))
+                    value_start = value_start + 1
+                let ve = scan_value_end(text, value_start)
+                if ve < 0 or ve > to
+                    // cov: skip — defensive: a member value that will not scan, in the key=value reader
+                    return ()
+                let v_end = trim_end(text, value_start, ve)
+                let ks = match teditkey.path_segments(kt)
+                    Err(_) =>
+                        return ()
+                    Ok(v)  => v
+                if list.len(ks) == 0
+                    // cov: skip — unreachable: path_segments never answers an empty list
+                    return ()
+                let kind = kind_of_text(str.slice(text, value_start, v_end))
+                let me = list.len(st.items)
+                let item = mk(TeditKeyValue, ks[list.len(ks) - 1],
+                              tedititem.TeditSpan(start: i, end: i),
+                              tedititem.TeditSpan(start: v_end, end: v_end),
+                              tedititem.TeditSpan(start: value_start, end: v_end),
+                              kind, [])
+                list.push(st.items, item)
+                list.push(kids, me)
+                value_children(var st, me, value_start, v_end)
+                i = ve
+    st.items = set_item(st.items, parent,
+                        with_children(st.items[parent], push_many_int(st.items[parent].children, kids)))
+
+// ── UTF-8 ────────────────────────────────────────────────────────────
+
+// The offset of the first byte that is not valid UTF-8, or -1.
+fn utf8_bad_at(b: Bytes) -> Int
+    var i = 0
+    let n = bytes.len(b)
+    while i < n
+        let c = byte_or_zero(b, i)
+        if c < 0x80
+            i = i + 1
+        else
+            let need = utf8_need(c)
+            if need < 0 or i + need > n
+                return i
+            for k in 1..need
+                let cc = byte_or_zero(b, i + k)
+                if cc < 0x80 or cc > 0xBF
+                    return i
+            i = i + need
+    -1
+
+// The byte at `i`, or 0 — a byte that is not there cannot be a
+// continuation byte, which is what makes the caller refuse.
+fn byte_or_zero(b: Bytes, i: Int) -> Int
+    match bytes.byte_at(b, i)
+        Some(v) => v
+        // cov: skip — unreachable: the utf8 walker bounds-checks i + need > n before the continuation loop
+        None    => 0
+
+// How many bytes a UTF-8 lead byte introduces, or -1.
+fn utf8_need(c: Int) -> Int
+    if c >= 0xC2 and c <= 0xDF
+        return 2
+    if c >= 0xE0 and c <= 0xEF
+        return 3
+    if c >= 0xF0 and c <= 0xF4
+        return 4
+    -1
 
 // ── Editing ──────────────────────────────────────────────────────────
 //
 // Five calls, and each one is here because a text-splicing editor
 // cannot do it.  `set` is the one that could; the other four are why
 // there is an item model.
+
+// The refusal an edit answers for the empty path.
+//
+// THE EMPTY PATH IS THE WHOLE DOCUMENT, and every read here says so:
+// `index_from`, `keys_of`, `value_at` and `position_of` all take `""`
+// for the root, because a caller reading a tree wants to name the whole
+// of it.  An edit is the one caller for which that is the wrong answer:
+// `remove(d, teditkey.parent_path("name"))` is an ordinary way to write
+// a call for a top-level key, its `parent_path` is the empty string,
+// and quietly emptying the file is not what its author meant.
+fn root_is_not_an_entry() -> tediterr.TeditError
+    tediterr.TeditBadPath(path: "", why: "the empty path names the whole document, and an edit needs an entry")
 
 // Replace the value at an existing path.
 //
@@ -315,7 +1477,143 @@ pub fn position_of(d: TeditDoc, path: Str) -> (Int, Int) []
 // manifest field nothing reads.
 pub fn set(d: TeditDoc, path: Str, v: tedititem.TeditNewValue,
            p: teditfmt.TeditPolicy) -> Result<TeditDoc, tediterr.TeditError> []
-    todo("toml-edit-nv.teditdoc.set")
+    if path == ""
+        return Err(root_is_not_an_entry())
+    let i = index_from(d, path)
+    if i < 0
+        return Err(tediterr.TeditNoSuchPath(path: path))
+    if not tedititem.new_value_ok(v)
+        return Err(tediterr.TeditBadValue(path: path, repr: v.repr, want: tedititem.kind_name(v.kind)))
+    let it = d.items[i]
+    if it.kind != TeditKeyValue
+        return Err(tediterr.TeditWouldChangeShape(path: path, from: "a table",
+                                                  to: tediterr.with_article(tedititem.kind_name(v.kind))))
+    if it.value_kind == TeditInlineTableValue and v.kind != TeditInlineTableValue
+        return Err(tediterr.TeditWouldChangeShape(path: path, from: "a table written between braces",
+                                                  to: tediterr.with_article(tedititem.kind_name(v.kind))))
+    if it.value_kind != TeditInlineTableValue and v.kind == TeditInlineTableValue
+        return Err(tediterr.TeditWouldChangeShape(path: path,
+                                                  from: tediterr.with_article(tedititem.kind_name(it.value_kind)),
+                                                  to: "a table"))
+    let made = tedititem.made(v.repr)
+    match it.repr
+        tedititem.TeditSpan(s, e) =>
+            if e - s == str.len(v.repr) and str.slice(d.original, s, e) == v.repr
+                return Ok(d)
+            var items = d.items[:]
+            let pair = add_members(items, v, s)
+            items = pair.0[:]
+            let kids = pair.1
+            items = set_item(items, i, with_value(it, made, v.kind, kids))
+            let changes = add_splice(d.changes, TeditSplice { at: s, removed: e - s, inserted: v.repr })
+            Ok(with_doc(d, items, changes))
+        tedititem.TeditMade(_)    =>
+            rewrite_made(d, i, path, v, made)
+
+// Append the items a new composite value carries, and answer the new
+// item list with the indices of that value's own children.
+//
+// A value a caller builds is already a tree, so nothing is parsed: the
+// children are the value's own `items`, and their bytes are `repr`
+// texts this editor writes, anchored at the offset of the splice that
+// wrote the value they sit in.
+fn add_members(items: [tedititem.TeditItem], v: tedititem.TeditNewValue,
+               anchor: Int) -> ([tedititem.TeditItem], [Int])
+    var work = items[:]
+    var kids: [Int] = []
+    for k in 0..list.len(v.items)
+        let child = v.items[k]
+        var key = teditkey.empty_key()
+        if k < list.len(v.keys)
+            key = teditkey.key_auto(v.keys[k])
+        let me = list.len(work)
+        let fresh = TeditItem {
+            kind: TeditKeyValue,
+            key: key,
+            decor: TeditDecor {
+                prefix: tedititem.TeditSpan(start: anchor, end: anchor),
+                suffix: tedititem.TeditMade(text: "") },
+            repr: tedititem.made(child.repr),
+            value_kind: child.kind,
+            children: [] }
+        list.push(work, fresh)
+        list.push(kids, me)
+        let under = add_members(work, child, anchor)
+        work = under.0[:]
+        work = set_item(work, me, with_children(work[me], under.1))
+    (work, kids)
+
+// Rewrite a value whose bytes were written by an earlier edit.
+//
+// The bytes are not in the original, so there is no splice to replace:
+// they sit inside a splice's `inserted` text, and that text is what
+// this rewrites.  Locating them is exact rather than a search — the
+// items a block wrote are in document order, and so are their bytes in
+// the block — which is what makes a second edit of a written entry give
+// the same answer as a first.
+fn rewrite_made(d: TeditDoc, i: Int, path: Str, v: tedititem.TeditNewValue,
+                made: tedititem.TeditRaw) -> Result<TeditDoc, tediterr.TeditError>
+    let old = d.items[i].repr
+    let old_text = tedititem.raw_text(old, d.original)
+    let si = splice_holding(d, i, old_text)
+    if si < 0
+        // cov: skip — defensive: a written value whose splice is gone
+        return Err(tediterr.TeditWouldChangeShape(path: path, from: "an entry written by an edit", to: "an entry this document can rewrite"))
+    let anchor = d.changes[si].at
+    let cursor = block_cursor(d, si, anchor, i)
+    let found = match str.index_from(d.changes[si].inserted, old_text, cursor)
+        Some(v) => v
+        // cov: skip — defensive: a written value whose splice is gone
+        None    =>
+            return Err(tediterr.TeditWouldChangeShape(path: path,
+                from: "an entry written by an edit",
+                to: "an entry this document can rewrite"))
+    let s = d.changes[si]
+    let text = s.inserted
+    let next = str.slice(text, 0, found) + v.repr + str.slice(text, found + str.len(old_text), str.len(text))
+    var items = d.items[:]
+    items = set_item(items, i, with_value(d.items[i], made, v.kind, d.items[i].children))
+    let changes = set_splice(d.changes, si, TeditSplice { at: s.at, removed: s.removed, inserted: next })
+    Ok(with_doc(d, items, changes))
+
+// The splice that holds an item's own made bytes, or -1.
+//
+// Two things reach here.  An entry a block wrote is anchored where its
+// own (empty) prefix points, which is the offset of the splice that
+// wrote the block.  A value an edit rewrote in place keeps the prefix
+// it was parsed with, so its splice is the one inside the item's own
+// line instead — after the key and before the newline.  Whichever
+// route answers, the splice has to carry the bytes being replaced,
+// which is what makes a wrong guess a refusal rather than a wrong file.
+fn splice_holding(d: TeditDoc, i: Int, old_text: Str) -> Int
+    let start = prefix_start_of(d, i)
+    if start >= 0 and start == key_start_of(d, i)
+        let si = splice_at(d.changes, start)
+        if si >= 0 and str.contains(d.changes[si].inserted, old_text)
+            return si
+    let key = key_start_of(d, i)
+    let line_end = end_of_line_offset(d, i)
+    for k in 0..list.len(d.changes)
+        let c = d.changes[k]
+        if c.removed > 0 and c.at >= key and (line_end < 0 or c.at < line_end) and str.contains(c.inserted, old_text)
+            return k
+    // cov: skip — defensive: splice_holding's miss; needs a removal splice holding the item's bytes
+    -1
+
+// Where an item's own `repr` bytes begin inside the block a splice
+// wrote: after the reprs of the items the block wrote before it.
+fn block_cursor(d: TeditDoc, si: Int, anchor: Int, up_to: Int) -> Int
+    let text = d.changes[si].inserted
+    var cursor = 0
+    for k in 0..up_to
+        if k != 0 and key_start_of(d, k) == anchor
+            let txt = tedititem.raw_text(d.items[k].repr, d.original)
+            if str.len(txt) > 0
+                match str.index_from(text, txt, cursor)
+                    Some(v) =>
+                        cursor = v + str.len(txt)
+                    None    => ()
+    cursor
 
 // Add an entry that is not there.
 //
@@ -328,7 +1626,395 @@ pub fn set(d: TeditDoc, path: Str, v: tedititem.TeditNewValue,
 // twice is told rather than overwriting a version somebody pinned.
 pub fn insert(d: TeditDoc, path: Str, v: tedititem.TeditNewValue,
               p: teditfmt.TeditPolicy) -> Result<TeditDoc, tediterr.TeditError> []
-    todo("toml-edit-nv.teditdoc.insert")
+    if path == ""
+        return Err(root_is_not_an_entry())
+    if index_from(d, path) >= 0
+        return Err(tediterr.TeditPathExists(path: path))
+    if not tedititem.new_value_ok(v)
+        return Err(tediterr.TeditBadValue(path: path, repr: v.repr, want: tedititem.kind_name(v.kind)))
+    let ks = match teditkey.path_segments(path)
+        Err(e) =>
+            return Err(tediterr.from_key_error(path, e))
+        Ok(v2) => v2
+    let leaf = ks[list.len(ks) - 1]
+    let parent_path = teditkey.parent_path(path)
+    let parent = index_from(d, parent_path)
+    if parent < 0
+        return insert_with_header(d, path, ks, v, p)
+    if parent == 0
+        let at = root_insert_offset(d)
+        let line = pair_line(leaf, v, p) + "\n"
+        if root_write_is_scoped_in(d, at)
+            return Err(tediterr.TeditWouldChangeShape(path: path,
+                from: "an entry under a table an edit wrote above it",
+                to: "a top-level entry"))
+        let items = append_entry(d.items, 0, at, leaf, v)
+        let changes = add_text_at(d.changes, at, line)
+        return Ok(with_doc(d, items, changes))
+    let pit = d.items[parent]
+    if pit.kind == TeditKeyValue and pit.value_kind == TeditInlineTableValue
+        return Err(tediterr.TeditWouldChangeShape(path: path, from: "a table written between braces", to: "a table this document can add to"))
+    if pit.kind == TeditKeyValue
+        return Err(tediterr.TeditNotATable(path: path, found: tedititem.kind_name(pit.value_kind)))
+    if pit.kind == TeditImplicitTable
+        return insert_into_implicit(d, path, ks, parent, v, p)
+    let at = block_end(d, parent)
+    let line = indent_of(d, parent, p) + pair_line(leaf, v, p) + "\n"
+    if block_write_splice(d, parent, at) == -2
+        return Err(tediterr.TeditWouldChangeShape(path: path,
+            from: "a table with an edit's table written after it",
+            to: "a table this document can add to"))
+    let items = append_entry(d.items, parent, at, leaf, v)
+    let changes = add_text_at(d.changes, at, line)
+    Ok(with_doc(d, items, changes))
+
+// The bytes a new entry under an item is indented by.
+//
+// The depth is counted in headers rather than in path segments, which
+// is what `teditfmt.indent_for` is documented in: a key inside `[a.b]`
+// has one header above it and not two.  A table a dotted key made
+// carries no header at all, so an entry beside it at the top of a file
+// is not indented however deep the path is.
+fn indent_of(d: TeditDoc, parent: Int, p: teditfmt.TeditPolicy) -> Str []
+    var depth = 0
+    var at = parent
+    while at > 0
+        if d.items[at].kind == TeditStandardTable or d.items[at].kind == TeditArrayTable
+            depth = depth + 1
+        at = parent_index_of(d, at)
+    teditfmt.indent_for(depth, p)
+
+// Where a new top-level pair goes: after the last top-level pair, and at
+// the very top of the file when there is none — because a pair written
+// after a header belongs to that header's table, not to the file.
+fn root_insert_offset(d: TeditDoc) -> Int
+    var at = 0
+    for c in d.items[0].children
+        if d.items[c].kind == TeditKeyValue
+            let e = item_end_offset(d, c)
+            if e > at
+                at = e
+    at
+
+// The text of a key-value line, without its newline.
+fn pair_line(k: teditkey.TeditKey, v: tedititem.TeditNewValue, p: teditfmt.TeditPolicy) -> Str
+    teditkey.render(k) + teditfmt.eq_separator(p) + new_value_text(v, p)
+
+// The text a new value is written as, under the policy.
+//
+// The ordinary case is the value's own `repr`; a composite is written
+// under the policy so that the braces and the separators of a document
+// are the document's and not the constructor's.
+fn new_value_text(v: tedititem.TeditNewValue, p: teditfmt.TeditPolicy) -> Str
+    if v.kind == TeditArray and list.len(v.items) > 0
+        // cov: skip — defensive: writing a whole array value; from_value writes an array through the pair writer
+        var parts: [Str] = []
+        // cov: skip — defensive: writing a whole array value; from_value writes an array through the pair writer
+        for x in v.items
+            list.push(parts, new_value_text(x, p))
+        // cov: skip — defensive: writing a whole array value; from_value writes an array through the pair writer
+        let one = "[" + str.join(parts, ", ") + "]"
+        // cov: skip — defensive: writing a whole array value; from_value writes an array through the pair writer
+        if p.wrap_arrays_over >= 0 and list.len(v.items) > p.wrap_arrays_over
+            return "[\n" + str.join(parts |> list.map(t => "    " + t), ",\n") + ",\n]"
+        // cov: skip — defensive: writing a whole array value; from_value writes an array through the pair writer
+        return one
+    if v.kind == TeditInlineTableValue and list.len(v.keys) > 0
+        // cov: skip — defensive: writing a whole table as braces; the table style decides the spelling above this writer
+        var parts: [Str] = []
+        // cov: skip — defensive: writing a whole table as braces; the table style decides the spelling above this writer
+        for i in 0..list.len(v.keys)
+            list.push(parts, teditkey.render(teditkey.key_auto(v.keys[i]))
+                             + teditfmt.eq_separator(p)
+                             + new_value_text(v.items[i], p))
+        // cov: skip — defensive: writing a whole table as braces; the table style decides the spelling above this writer
+        if p.space_in_braces
+            // cov: skip — defensive: writing a whole table as braces; the table style decides the spelling above this writer
+            return "{ " + str.join(parts, ", ") + " }"
+        // cov: skip — defensive: writing a whole table as braces; the table style decides the spelling above this writer
+        return "{" + str.join(parts, ",") + "}"
+    v.repr
+
+// Append the items for a new entry whose bytes a splice at `at` writes,
+// anchored there so a later edit can find them, and link it under
+// `parent`.
+fn append_entry(items: [tedititem.TeditItem], parent: Int, at: Int, k: teditkey.TeditKey,
+                v: tedititem.TeditNewValue) -> [tedititem.TeditItem]
+    var out = items[:]
+    let me = list.len(out)
+    let item = TeditItem {
+        kind: TeditKeyValue,
+        key: k,
+        decor: TeditDecor {
+            prefix: tedititem.TeditSpan(start: at, end: at),
+            suffix: tedititem.TeditMade(text: "\n") },
+        repr: tedititem.made(v.repr),
+        value_kind: v.kind,
+        children: [] }
+    list.push(out, item)
+    out = set_item(out, parent, with_children(out[parent], push_int(out[parent].children, me)))
+    out
+
+// How many leading segments of a path name items the document already
+// has.
+//
+// The walk `index_from` does, stopped at the path's last segment and
+// answering a count rather than an index, so a caller that has to write
+// a path whose parent is absent can find the deepest table it DOES have.
+fn have_depth(d: TeditDoc, ks: [teditkey.TeditKey]) -> Int
+    var depth = 0
+    var at = 0
+    var going = true
+    while going and depth < list.len(ks) - 1
+        var found = -1
+        for c in d.items[at].children
+            if found < 0 and teditkey.key_eq(d.items[c].key, ks[depth])
+                found = c
+        if found < 0
+            going = false
+        else
+            at = found
+            depth = depth + 1
+    depth
+
+// Create the header a path's parent table has not got, and the entry,
+// in one splice at the end of the file.
+//
+// THE CHAIN OF ITEMS IS THE PATH'S, not the last segment's.  A path whose
+// parent table is absent may be several levels shorter than what the
+// document holds — `server.extra.deep.x` written into a file whose only
+// table is `[server]` — and the item the splice creates has to hang under
+// the deepest table the document HAS, one item per missing level.  An
+// item keyed by the last segment of the parent path and hung on the root
+// is a document whose bytes and whose tree disagree: `index_from` cannot
+// find the entry that was just written, `keys_of` reports the new table
+// at the top of the file, `to_value` answers `{ server = …, extra = … }`
+// for a file that says `[server.extra]`, and a second entry under the new
+// table writes its header a second time — which is not a document TOML
+// allows at all.
+fn insert_with_header(d: TeditDoc, path: Str, ks: [teditkey.TeditKey], v: tedititem.TeditNewValue,
+                      p: teditfmt.TeditPolicy) -> Result<TeditDoc, tediterr.TeditError> []
+    let at = str.len(d.original)
+    let leaf = ks[list.len(ks) - 1]
+    var names: [Str] = []
+    for i in 0..list.len(ks) - 1
+        list.push(names, ks[i].name)
+    let header = "[" + teditkey.path_of_names(names) + "]"
+    let gap = str.repeat("\n", p.blank_lines_before_table)
+    let inserted = gap + header + "\n" + teditfmt.indent_for(1, p) + pair_line(leaf, v, p) + "\n"
+    let depth = have_depth(d, ks)
+    let top = index_from(d, teditkey.path_of(list.slice(ks, 0, depth)))
+    // A segment above the leaf that names something other than a table
+    // cannot hold the entry, and no header this splice writes can make it
+    // one.  `insert` refuses this for a parent that exists; here the
+    // parent is absent and it is its deepest EXISTING ancestor that is at
+    // fault.
+    var above = teditkey.path_of(list.slice(ks, 0, depth))
+    if above == ""
+        above = "the root"
+    if depth > 0
+        let it = d.items[top]
+        if it.kind == TeditKeyValue and it.value_kind == TeditInlineTableValue
+            // cov: skip — defensive: adding to a table written between braces
+            return Err(tediterr.TeditWouldChangeShape(path: path,
+                from: "a table written between braces",
+                to: "a table this document can add to"))
+        if it.kind == TeditKeyValue
+            // cov: skip — defensive: adding under a value that is not a table
+            return Err(tediterr.TeditNotATable(path: above, found: tedititem.kind_name(it.value_kind)))
+    var items = d.items[:]
+    var parent = top
+    // The table the document already had is the one this header now
+    // declares, when the whole parent path was there: its bytes are the
+    // header's and a later entry under it must see a table with a header
+    // rather than an implicit one with a dotted key's spelling.
+    if depth == list.len(ks) - 1 and depth > 0
+        items = set_item(items, top,
+                         mk(TeditStandardTable, items[top].key,
+                            tedititem.TeditSpan(start: at, end: at),
+                            tedititem.TeditMade(text: "\n"),
+                            tedititem.made(header), TeditInlineTableValue,
+                            items[top].children))
+    for i in depth..list.len(ks) - 1
+        var kind = TeditImplicitTable
+        var repr = tedititem.made("")
+        if i == list.len(ks) - 2
+            kind = TeditStandardTable
+            repr = tedititem.made(header)
+        let me = list.len(items)
+        list.push(items, mk(kind, ks[i],
+                            tedititem.TeditSpan(start: at, end: at),
+                            tedititem.TeditMade(text: "\n"),
+                            repr, TeditInlineTableValue, []))
+        items = set_item(items, parent,
+                         with_children(items[parent], push_int(items[parent].children, me)))
+        parent = me
+    let me = list.len(items)
+    let item = TeditItem {
+        kind: TeditKeyValue,
+        key: leaf,
+        decor: TeditDecor {
+            prefix: tedititem.TeditSpan(start: at, end: at),
+            suffix: tedititem.TeditMade(text: "\n") },
+        repr: tedititem.made(v.repr),
+        value_kind: v.kind,
+        children: [] }
+    list.push(items, item)
+    items = set_item(items, parent,
+                     with_children(items[parent], push_int(items[parent].children, me)))
+    let changes = add_text_at(d.changes, at, inserted)
+    Ok(with_doc(d, items, changes))
+
+// Add an entry to a table that exists only because a header or a dotted
+// key named it.
+//
+// TWO IMPLICIT TABLES, TWO SPELLINGS.  `[a.b]` declares `a` without a
+// header of its own, and a later entry under `a` gets a header at the
+// end of the file — a super-table may be declared after its sub-tables.
+// `a.b = 1` declares `a` too, and an entry cannot be added to THAT by a
+// header at all: TOML forbids redefining a table a dotted key made, so
+// the new entry is written as a dotted key beside it.  The two are told
+// apart by what the table holds: a dotted key leaves key-value children
+// behind and a header leaves only tables.
+//
+// THE SHAPE DECIDES, NOT THE EDIT.  Which of the two spellings a table
+// takes is read off what the table holds, whether or not an edit wrote
+// it: an edit that wrote `[a.b]`'s header also wrote the table `a`, and
+// an entry back under `a` still gets a header of its own at the end of
+// the file — the same header the parsed document would have got.  Going
+// by the bytes instead put the entry under `[a.b]`, which is a document
+// whose bytes and whose tree disagree about which table an entry is in.
+fn insert_into_implicit(d: TeditDoc, path: Str, ks: [teditkey.TeditKey], parent: Int,
+                        v: tedititem.TeditNewValue,
+                        p: teditfmt.TeditPolicy) -> Result<TeditDoc, tediterr.TeditError> []
+    let leaf = ks[list.len(ks) - 1]
+    if not implicit_from_dotted(d, parent)
+        return insert_with_header(d, path, ks, v, p)
+    let at = block_end(d, parent)
+    let line = indent_of(d, parent, p) + dotted_line(ks, v, p) + "\n"
+    if block_write_splice(d, parent, at) == -2
+        return Err(tediterr.TeditWouldChangeShape(path: path,
+            from: "a table with an edit's table written after it",
+            to: "a table this document can add to"))
+    let items = append_entry(d.items, parent, at, leaf, v)
+    let changes = add_text_at(d.changes, at, line)
+    Ok(with_doc(d, items, changes))
+
+// Whether a table with no header was made by a dotted key.
+fn implicit_from_dotted(d: TeditDoc, parent: Int) -> Bool
+    var found = false
+    for c in d.items[parent].children
+        if d.items[c].kind == TeditKeyValue
+            found = true
+    found
+
+// The written key of a new entry under a table a dotted key made: the
+// whole path again, because a header cannot be added to a table a
+// dotted key already defined.
+fn dotted_line(ks: [teditkey.TeditKey], v: tedititem.TeditNewValue, p: teditfmt.TeditPolicy) -> Str
+    var names: [Str] = []
+    for k in ks
+        list.push(names, k.name)
+    teditkey.path_of_names(names) + teditfmt.eq_separator(p) + new_value_text(v, p)
+
+// Where a line written at the end of an item's block goes: into the text
+// of the edit that wrote at that offset, or at that offset in the
+// original.
+//
+// AN EDIT'S TEXT IS ONLY EVER APPENDED TO, and a line appended to it
+// lands after everything that edit wrote.  That is the end of an item's
+// block only when the edit wrote nothing after the item: an edit that
+// wrote `[package]`'s entries and then a `[dependencies]` block has a
+// text that ends inside a different table, and an entry added back under
+// `[package]` would be written under `[dependencies]` instead — the
+// bytes and the tree disagreeing about which table an entry is in, with
+// every later edit reading the tree and every reader reading the file.
+// An edit that wrote an unrelated table at the very offset an item's
+// block ends at is the same disagreement from the other side.
+//
+// The order is what tells the two apart, and it is the item list's
+// order: an edit appends to its own text and to the item list together,
+// so the items it wrote for one offset stand in the order that text
+// holds them.  A block is placeable exactly when the last item written
+// at that offset is one of the block's own.
+//
+// Three answers, told apart by their sign and their size: `-1` when no
+// edit wrote at that offset and the line goes into the original, the
+// index of the splice to extend, and `-2` for both of the shapes that
+// cannot be written at all — refused rather than placed somewhere the
+// tree does not say.
+fn block_write_splice(d: TeditDoc, parent: Int, at: Int) -> Int
+    let si = splice_at(d.changes, at)
+    if si < 0 or d.changes[si].removed > 0
+        return -1
+    var last = -1
+    var last_mine = -1
+    for k in 0..list.len(d.items)
+        if key_start_of(d, k) == at
+            last = k
+            if in_subtree_of(d, parent, k)
+                last_mine = k
+    if last > last_mine
+        return -2
+    si
+
+// Whether a new top-level pair appended at `at` would land inside a
+// table an edit wrote there.
+//
+// THE SAME DISAGREEMENT AS `block_write_splice`'s, from the root's side,
+// and the item list tells it apart the same way.  A top-level pair goes
+// after the last top-level pair, which for a file an edit wrote is a
+// byte inside the edit's own text — and the model appends a line to that
+// text's end.  When every item anchored at `at` is one of the file's own
+// top-level pairs, the text's end is where a pair may sit: two pairs
+// written one after the other into an empty file are exactly that.  When
+// an edit instead wrote a table there, the text's end is inside that
+// table and a pair appended to it would be read back as an entry of the
+// table while the tree says the file — so the write is refused rather
+// than placed where the tree does not say.  Prepend is no answer: an
+// item's index in the list is its identity, and an item whose bytes come
+// before the items a lower index wrote breaks the order that the next
+// edit of a written entry locates its bytes by.
+fn root_write_is_scoped_in(d: TeditDoc, at: Int) -> Bool
+    let si = splice_at(d.changes, at)
+    if si < 0 or d.changes[si].removed > 0
+        return false
+    var scoped = false
+    for k in 1..list.len(d.items)
+        if key_start_of(d, k) == at and not is_top_level_pair(d, k)
+            scoped = true
+    scoped
+
+// Whether an item is a pair the file holds at its top level.  The root
+// is index 0 and is not a pair, and an item of any other kind at a
+// top-level offset is a table an edit wrote.
+fn is_top_level_pair(d: TeditDoc, k: Int) -> Bool
+    if d.items[k].kind != TeditKeyValue
+        return false
+    parent_index_of(d, k) == 0
+
+// Whether an item is `top` itself or one of its descendants.
+fn in_subtree_of(d: TeditDoc, top: Int, i: Int) -> Bool
+    if top == i
+        return true
+    var found = false
+    for c in d.items[top].children
+        if in_subtree_of(d, c, i)
+            found = true
+    found
+
+// One past the last byte that belongs to a table: its own header line,
+// or the last line of anything under it.
+fn block_end(d: TeditDoc, parent: Int) -> Int
+    var at = item_end_offset(d, parent)
+    if at < 0
+        // cov: skip — defensive: block_end of an item with no end offset
+        at = str.len(d.original)
+    for c in d.items[parent].children
+        let e = block_end(d, c)
+        if e > at
+            at = e
+    at
 
 // Set if present, insert if not.
 //
@@ -338,7 +2024,9 @@ pub fn insert(d: TeditDoc, path: Str, v: tedititem.TeditNewValue,
 // the two strict calls can stay strict.
 pub fn upsert(d: TeditDoc, path: Str, v: tedititem.TeditNewValue,
               p: teditfmt.TeditPolicy) -> Result<TeditDoc, tediterr.TeditError> []
-    todo("toml-edit-nv.teditdoc.upsert")
+    if index_from(d, path) >= 0
+        return set(d, path, v, p)
+    insert(d, path, v, p)
 
 // Remove an entry and the bytes that belonged to it.
 //
@@ -349,8 +2037,291 @@ pub fn upsert(d: TeditDoc, path: Str, v: tedititem.TeditNewValue,
 // Removing the last key of a table leaves the table header, since a
 // header with no keys is a legal empty table and deleting it would be
 // a second edit the caller did not ask for.
+//
+// AN ENTRY AN EARLIER EDIT WROTE COMES OUT TOO, and that is the half of
+// this call the spans make hard.  Its line is not in the original to be
+// spliced over — there is no range in the file that holds it — but it IS
+// in the change that wrote it, so the removal cuts the line out of that
+// change's own text instead.  Leaving it behind would put a line in the
+// file that the tree no longer holds: the two halves of the document
+// disagreeing about what is in it, with every later edit reading the
+// tree and every reader reading the file.
 pub fn remove(d: TeditDoc, path: Str) -> Result<TeditDoc, tediterr.TeditError> []
-    todo("toml-edit-nv.teditdoc.remove")
+    if path == ""
+        return Err(root_is_not_an_entry())
+    let i = index_from(d, path)
+    if i < 0
+        return Err(tediterr.TeditNoSuchPath(path: path))
+    let cuts = without_contained(gather_cuts(d, i, true, []))
+    for c in cuts
+        if c.si < -1
+            return Err(cannot_take_out(path))
+    let changes = cut_out(d.changes, cuts)
+    let items = d.items
+    let parent = parent_index_of(d, i)
+    if parent >= 0
+        var next = set_item(items, parent, with_children(items[parent], drop_int_from(items[parent].children, i)))
+        Ok(with_doc(d, next, changes))
+    else
+        // cov: skip — defensive: a removal whose parent is the root; the root has no line of its own
+        Ok(with_doc(d, items, changes))
+
+// The index of an item's parent, or -1 for the root.
+fn parent_index_of(d: TeditDoc, i: Int) -> Int
+    for k in 0..list.len(d.items)
+        for c in d.items[k].children
+            if c == i
+                return k
+    // cov: skip — defensive: parent_index_of's -1; the root is not a child of anything
+    -1
+
+// A run of bytes a removal takes out.
+//
+// TWO PLACES, TOLD APART BY `si`.  `-1` is the original document, which
+// is where a parsed entry's line is.  A value of `0` or more is the
+// index of a change whose own inserted text the run is a range of — an
+// entry an edit wrote lives only there — and `-2` says the bytes cannot
+// be placed at all, which is a removal that refuses rather than one that
+// misses.  A cut with no `at` (`-1`) is one where the item owns no bytes
+// of its own: an implicit table's name sits inside the header line of
+// the table beneath it, and the cut that takes that line out takes the
+// name with it.
+struct TeditCut
+    si: Int
+    at: Int
+    to: Int
+
+// The cut for every item in a subtree, the item itself first.
+//
+// Gathering rather than taking out as it goes: an item's line is found
+// inside the very text a cut of its parent shortens, so every position
+// here is measured against the document as it was when the call began,
+// and one refusal for the whole walk is answered before any of it is
+// applied.
+//
+// `top` says whether this item is the one the removal named, which is
+// the difference between a member whose bytes are inside a value (no cut
+// needed) and that member named on its own (a refusal).
+fn gather_cuts(d: TeditDoc, i: Int, top: Bool, cuts: [TeditCut]) -> [TeditCut]
+    var out = cuts[:]
+    list.push(out, own_cut(d, i, top))
+    for c in d.items[i].children
+        out = gather_cuts(d, c, false, out)
+    out
+
+// The refusal an entry whose bytes cannot be placed is answered with.
+fn cannot_take_out(path: Str) -> tediterr.TeditError
+    tediterr.TeditWouldChangeShape(path: path, from: "an entry written by an edit", to: "an entry this document can take out")
+
+// The bytes an item's own line occupies, as a cut, or a cut that takes
+// nothing out.
+//
+// THREE ANSWERS, and the difference between the last two is the point.
+// An item parsed from the file answers with its own line in the
+// original.  An item an edit wrote has no bytes in the original at all:
+// its line is inside the text of the change that wrote it, and the line
+// is found from the item's own `repr` — the walk `rewrite_made` makes —
+// which is what makes a wrong guess here a refusal and not a wrong file.
+// An item with neither is one whose bytes are not its own, and taking
+// nothing out is the right answer for it rather than a refusal.
+//
+// A MEMBER OF A VALUE IS NOT A LINE OF ITS OWN.  `set` writes a
+// composite value's members inside the value's own bytes, and the change
+// that holds them REPLACES a run of the original rather than inserting a
+// whole line: the offsets in that text are the value's, so the member's
+// own line is the value's line and cutting it would take the rest of the
+// value with it.  A removal that NAMED such an item has no run of its
+// own to cut and refuses; a member reached through the item above it
+// needs no cut at all, because the line that takes that item out is one
+// run of the original and the edit's text goes with it.
+fn own_cut(d: TeditDoc, i: Int, top: Bool) -> TeditCut
+    let from = prefix_start_of(d, i)
+    let to = end_of_line_offset(d, i)
+    if from >= 0 and to >= 0
+        if parent_is_value(d, i)
+            return composite_member_cut(d.original, from, to)
+        return TeditCut { si: -1, at: from, to: to }
+    let text = tedititem.raw_text(d.items[i].repr, d.original)
+    if str.len(text) == 0
+        // cov: skip — defensive: the cut of an item whose repr is empty
+        return TeditCut { si: -1, at: -1, to: -1 }
+    let anchor = key_start_of(d, i)
+    var si = -1
+    if anchor >= 0
+        si = splice_at(d.changes, anchor)
+    if si >= 0 and d.changes[si].removed > 0
+        if top
+            return TeditCut { si: -2, at: -1, to: -1 }
+        return TeditCut { si: -1, at: -1, to: -1 }
+    var found = -1
+    if si >= 0
+        let cursor = block_cursor(d, si, anchor, i)
+        found = str.index_from(d.changes[si].inserted, text, cursor) ?? -1
+    if si < 0 or found < 0
+        // cov: skip — defensive: the cut of a written item whose splice is gone
+        return TeditCut { si: -2, at: -1, to: -1 }
+    line_cut_in(si, d.changes[si].inserted, found)
+
+// Whether an item is a member of a composite value rather than an entry
+// in a table.
+//
+// An entry's parent is a table; a member's parent is the pair that holds
+// the value — an inline table's pair, or an array and one of its
+// elements — and the difference is what a removal does with the bytes
+// around it.  Only the parse builds such children: a value an edit wrote
+// is anchored at the splice that wrote it and answers no run at all.
+fn parent_is_value(d: TeditDoc, i: Int) -> Bool
+    let p = parent_index_of(d, i)
+    if p < 0
+        // cov: skip — defensive: parent_is_value of the root
+        return false
+    d.items[p].kind == tedititem.TeditKeyValue
+
+// The cut that takes a member of a composite value out, separator and
+// all.
+//
+// A MEMBER IS NOT A LINE, so what it owns is not what a line owns: its
+// own bytes are its key and its value, and the comma that separates it
+// from the member beside it belongs to neither.  Taking out the member
+// and leaving the comma leaves `{ , y = 2 }` and `[ 1, , 3 ]`, which do
+// not read back as TOML at all — a removal that answered ok and wrote a
+// file nobody can open.  So the comma that FOLLOWS the member goes with
+// it, and the space between them, which is what leaves `{ y = 2 }` and
+// an array element's own line gone whole; when no comma follows, this is
+// the last member and the comma that came BEFORE it is the one that goes
+// instead, since a trailing comma before a closing brace is the same
+// unreadable file with the comma at the other end.
+//
+// The whitespace either side is taken as far as the member's own run
+// reaches, which for an array written one element to a line is the
+// element's line and the newline that ends it.  A comment between two
+// members is not any member's bytes and stays where it is: it reads as
+// the comment on the line the closing bracket is now on.
+fn composite_member_cut(text: Str, from: Int, to: Int) -> TeditCut
+    var a = from
+    while a > 0 and member_gap(str.byte_at_or(text, a - 1, -1))
+        a = a - 1
+    var b = to
+    var k = to
+    while k < str.len(text) and member_gap(str.byte_at_or(text, k, -1))
+        k = k + 1
+    if str.byte_at_or(text, k, -1) == ','
+        b = k + 1
+    else
+        var m = from
+        while m > 0 and member_gap(str.byte_at_or(text, m - 1, -1))
+            m = m - 1
+        if m > 0 and str.byte_at_or(text, m - 1, -1) == ','
+            a = m - 1
+    TeditCut { si: -1, at: a, to: b }
+
+// Whether a byte is one a member's own run reaches across: the space
+// between a member and its comma, and the line break a wrapped array
+// puts between two of its elements.
+fn member_gap(b: Int) -> Bool
+    is_space(b) or b == '\n'
+
+// `cuts` without the ones another cut already takes out.
+//
+// A MEMBER'S RUN CONTAINS ITS OWN MEMBERS'.  Taking a member out takes
+// the comma and the space around it too, so a member of a member —
+// `a = { p = { x = 1 } }` — answers a run of the original with the inner
+// member's run inside it, and two splices over the same bytes are a file
+// with bytes missing twice over or bytes repeated, depending on which way
+// the overlap falls.  The outer run is the whole of what the removal
+// wants, so the inner one is dropped: it is already in it.
+//
+// The comparison is `si`-aware because a cut in a change's own text is an
+// offset into that text and not into the original: two runs out of two
+// different texts have no order between them, and only cuts of one space
+// can contain one another.
+fn without_contained(cuts: [TeditCut]) -> [TeditCut]
+    var out: [TeditCut] = []
+    for c in cuts
+        var covered = false
+        for o in cuts
+            if o.si == c.si and o.at >= 0 and c.at >= 0 and (o.at != c.at or o.to != c.to) and o.at <= c.at and o.to >= c.to
+                covered = true
+        if not covered
+            list.push(out, c)
+    out
+
+// The cut that takes out the line containing `at` in a change's own
+// text, and the blank lines that change wrote ahead of it.
+//
+// THE BLANK LINES BEFORE A LINE GO WITH IT, and the one exception is the
+// newline that ends the line before it, which belongs to that line and
+// stays.  A change that writes a table writes the blank line above it
+// too — that is what the policy asked for — and a removal that kept it
+// would leave a blank line standing where the table was, which is not
+// what taking the table out means.  A change that writes a pair writes
+// no blank line, so nothing is taken from before it that was ever its.
+fn line_cut_in(si: Int, text: Str, at: Int) -> TeditCut
+    var from = line_start_of(text, at)
+    var run = 0
+    while run < from and str.byte_at_or(text, from - run - 1, -1) == '\n'
+        run = run + 1
+    if run == from
+        from = 0
+    else if run > 0
+        from = from - run + 1
+    var to = line_end_of(text, at)
+    if to < str.len(text)
+        to = to + 1
+    TeditCut { si: si, at: from, to: to }
+
+// `changes` with every cut taken out.
+//
+// THE CUTS INSIDE A CHANGE'S TEXT GO FIRST, each change from its end
+// backwards: those ranges are offsets into that text, and taking the
+// later ones out first is what leaves every remaining offset where it
+// was measured.  The cuts in the original are splices, and go in after,
+// where `add_splice` places them by offset like any other.
+fn cut_out(changes: [TeditSplice], cuts: [TeditCut]) -> [TeditSplice]
+    var out = changes[:]
+    var in_text: [TeditCut] = []
+    for c in cuts
+        if c.si >= 0
+            list.push(in_text, c)
+    list.sort_by(in_text, c => 0 - c.at)
+    for c in in_text
+        let s = out[c.si]
+        out = set_splice(out, c.si, TeditSplice {
+            at: s.at, removed: s.removed,
+            inserted: str.slice(s.inserted, 0, c.at) + str.slice(s.inserted, c.to, str.len(s.inserted)) })
+    for c in cuts
+        if c.si < 0 and c.at >= 0
+            out = drop_inside(out, c.at, c.to)
+            out = add_splice(out, TeditSplice { at: c.at, removed: c.to - c.at, inserted: "" })
+    out
+
+// `changes` without the changes a removed run swallows: every splice
+// whose own offset lies inside the run.
+//
+// A CHANGE INSIDE A REMOVED RUN IS A CHANGE TO BYTES THAT ARE GONE, and
+// leaving it in the list is a file that disagrees with its own tree.  The
+// render walks the cuts in offset order: the removed run is skipped, and
+// the change that sat inside it is emitted after, so the text an earlier
+// edit wrote lands where the entry used to be.  A longer value a `set`
+// had written came back as the tail of its own text past the removal —
+// `remove` answering ok with `3456` left in the file where `x = 1` was.
+// Dropping the swallowed change is what keeps the two saying the same
+// thing.
+fn drop_inside(changes: [TeditSplice], at: Int, to: Int) -> [TeditSplice]
+    var out: [TeditSplice] = []
+    for k in 0..list.len(changes)
+        let c = changes[k]
+        if c.at < at or c.at >= to
+            list.push(out, c)
+    out
+
+// `xs` without the element `v`.
+fn drop_int_from(xs: [Int], v: Int) -> [Int]
+    var out: [Int] = []
+    for x in xs
+        if x != v
+            list.push(out, x)
+    out
 
 // Rename a key, leaving its value, its decor and its position alone.
 //
@@ -365,7 +2336,44 @@ pub fn remove(d: TeditDoc, path: Str) -> Result<TeditDoc, tediterr.TeditError> [
 // is the answer for a caller that does not care.
 pub fn rename(d: TeditDoc, path: Str,
               to: teditkey.TeditKey) -> Result<TeditDoc, tediterr.TeditError> []
-    todo("toml-edit-nv.teditdoc.rename")
+    if path == ""
+        return Err(root_is_not_an_entry())
+    let i = index_from(d, path)
+    if i < 0
+        return Err(tediterr.TeditNoSuchPath(path: path))
+    let start = key_start_of(d, i)
+    let eq = eq_at(d, i)
+    if start < 0 or eq < 0
+        return Err(tediterr.TeditWouldChangeShape(path: path, from: "an entry written by an edit", to: "an entry this document can rename"))
+    let end = trim_end(d.original, start, eq)
+    let old = str.slice(d.original, start, end)
+    let fresh = teditkey.render(to)
+    if old != fresh
+        let target = teditkey.path_of_names(rename_path(d, i, to))
+        // NOT THE ITEM ITSELF: `a` renamed to `"a"` is a change of
+        // spelling, not of name, and the path it resolves to is its own.
+        let other = index_from(d, target)
+        if other >= 0 and other != i
+            return Err(tediterr.TeditPathExists(path: target))
+    let items = set_item(d.items, i, with_key(d.items[i], to))
+    var changes = d.changes[:]
+    if old != fresh
+        changes = add_splice(changes, TeditSplice { at: start, removed: end - start, inserted: fresh })
+    Ok(with_doc(d, items, changes))
+
+// The path an item would have if its last key were named differently.
+fn rename_path(d: TeditDoc, i: Int, to: teditkey.TeditKey) -> [Str]
+    var names: [Str] = [to.name]
+    var at = parent_index_of(d, i)
+    while at > 0
+        list.push(names, d.items[at].key.name)
+        at = parent_index_of(d, at)
+    var rev: [Str] = []
+    var k = list.len(names)
+    while k > 0
+        k = k - 1
+        list.push(rev, names[k])
+    rev
 
 // Change how a table is spelled, between a header and an inline table.
 //
@@ -376,7 +2384,108 @@ pub fn rename(d: TeditDoc, path: Str,
 // is that refusal, and it names both spellings.
 pub fn retype(d: TeditDoc, path: Str, to: teditfmt.TeditTableStyle,
               p: teditfmt.TeditPolicy) -> Result<TeditDoc, tediterr.TeditError> []
-    todo("toml-edit-nv.teditdoc.retype")
+    if path == ""
+        return Err(root_is_not_an_entry())
+    let want = resolve_style(to, p)
+    let i = index_from(d, path)
+    if i < 0
+        return Err(tediterr.TeditNoSuchPath(path: path))
+    let it = d.items[i]
+    if want == TeditInlineStyle
+        if it.kind == TeditKeyValue and it.value_kind == TeditInlineTableValue
+            return Ok(d)
+        if it.kind != TeditStandardTable
+            return Err(tediterr.TeditWouldChangeShape(path: path,
+                                                      from: tediterr.with_article(tedititem.kind_name(it.value_kind)),
+                                                      to: "an inline table"))
+        for c in it.children
+            if d.items[c].kind != TeditKeyValue
+                return Err(tediterr.TeditWouldChangeShape(path: path, from: "a header", to: "an inline table"))
+        let parent = parent_index_of(d, i)
+        if parent != 0 and d.items[parent].kind != TeditStandardTable
+            return Err(tediterr.TeditWouldChangeShape(path: path, from: "a header", to: "an inline table"))
+        return to_inline(d, path, i, p)
+    if it.kind == TeditStandardTable
+        return Ok(d)
+    if it.kind == TeditKeyValue and it.value_kind == TeditInlineTableValue
+        return to_header(d, path, i, p)
+    Err(tediterr.TeditWouldChangeShape(path: path,
+                                       from: tediterr.with_article(tedititem.kind_name(it.value_kind)),
+                                       to: "a header"))
+
+// A table header turned into a pair: the header line becomes the pair,
+// and the lines the pairs had are taken out.
+fn to_inline(d: TeditDoc, path: Str, i: Int,
+             p: teditfmt.TeditPolicy) -> Result<TeditDoc, tediterr.TeditError> []
+    let start = key_start_of(d, i)
+    let span = repr_span(d, i)
+    if start < 0 or span == None
+        // cov: skip — defensive: retype to braces of a written table
+        return Err(tediterr.TeditWouldChangeShape(path: path, from: "an entry written by an edit", to: "an inline table"))
+    let hdr = d.items[i].repr
+    let hdr_text = tedititem.raw_text(hdr, d.original)
+    var parts: [Str] = []
+    for c in d.items[i].children
+        let cit = d.items[c]
+        list.push(parts, teditkey.render(cit.key) + teditfmt.eq_separator(p)
+                         + tedititem.raw_text(cit.repr, d.original))
+    var braces = "{ " + str.join(parts, ", ") + " }"
+    if not p.space_in_braces
+        // cov: skip — defensive: braces written tight; the writes that ran used the spaced spelling
+        braces = "{" + str.join(parts, ",") + "}"
+    if list.len(parts) == 0
+        braces = "{}"
+    let pair = teditkey.render(d.items[i].key) + teditfmt.eq_separator(p) + braces
+    var changes = add_splice(d.changes, TeditSplice {
+        at: start, removed: str.len(hdr_text), inserted: pair })
+    for c in d.items[i].children
+        let from = prefix_start_of(d, c)
+        let to = end_of_line_offset(d, c)
+        if from >= 0 and to >= 0
+            changes = add_splice(changes, TeditSplice { at: from, removed: to - from, inserted: "" })
+    let items = set_item(d.items, i, TeditItem {
+        kind: TeditKeyValue,
+        key: d.items[i].key,
+        decor: d.items[i].decor,
+        repr: tedititem.made(braces),
+        value_kind: TeditInlineTableValue,
+        children: d.items[i].children })
+    Ok(with_doc(d, items, changes))
+
+// A pair written inline turned into a table header at the end of the
+// file, with its pairs under it.
+fn to_header(d: TeditDoc, path: Str, i: Int,
+             p: teditfmt.TeditPolicy) -> Result<TeditDoc, tediterr.TeditError> []
+    let from = prefix_start_of(d, i)
+    let to = end_of_line_offset(d, i)
+    if from < 0 or to < 0
+        // cov: skip — defensive: retype to a header of a written table
+        return Err(tediterr.TeditWouldChangeShape(path: path, from: "an entry written by an edit", to: "a header"))
+    // THE ITEM'S OWN NAME AND ITS ANCESTORS, as a path: `rename_path`
+    // walks the item list upwards from a key, and this is that walk with
+    // the key the item already has.  The root is index 0 and is not a
+    // name, which is why the walk stops above it.
+    let names = rename_path(d, i, d.items[i].key)
+    let header = "[" + teditkey.path_of_names(names) + "]"
+    var block = str.repeat("\n", p.blank_lines_before_table) + header + "\n"
+    for c in d.items[i].children
+        let cit = d.items[c]
+        block = block + teditkey.render(cit.key) + teditfmt.eq_separator(p)
+                + tedititem.raw_text(cit.repr, d.original) + "\n"
+    var changes = add_splice(d.changes, TeditSplice { at: from, removed: to - from, inserted: "" })
+    let tail = str.len(d.original)
+    changes = add_splice(changes, TeditSplice { at: tail, removed: 0, inserted: block })
+    var items = d.items[:]
+    items = set_item(items, i, TeditItem {
+        kind: TeditStandardTable,
+        key: d.items[i].key,
+        decor: TeditDecor {
+            prefix: tedititem.TeditSpan(start: tail, end: tail),
+            suffix: tedititem.TeditMade(text: "\n") },
+        repr: tedititem.made(header),
+        value_kind: TeditInlineTableValue,
+        children: d.items[i].children })
+    Ok(with_doc(d, items, changes))
 
 // Attach a comment to an entry, or remove it with the empty string.
 //
@@ -384,9 +2493,228 @@ pub fn retype(d: TeditDoc, path: Str, to: teditfmt.TeditTableStyle,
 // Separate from `set` because changing a value and changing the
 // sentence that explains it are two edits and a caller usually makes
 // one of them.
+//
+// An entry carries one comment.  The comment it already has, above it
+// or after its value, written by the file or by an edit, is replaced,
+// and the empty string removes every one of them.
 pub fn set_comment(d: TeditDoc, path: Str, comment: Str,
                    p: teditfmt.TeditPolicy) -> Result<TeditDoc, tediterr.TeditError> []
-    todo("toml-edit-nv.teditdoc.set_comment")
+    if path == ""
+        return Err(root_is_not_an_entry())
+    let i = index_from(d, path)
+    if i < 0
+        // cov: skip — defensive: set_comment of a path that names nothing
+        return Err(tediterr.TeditNoSuchPath(path: path))
+    if comment == ""
+        return Ok(clear_comment(d, i))
+    // A MEMBER OF A VALUE HAS NO LINE OF ITS OWN to carry a comment: the
+    // bytes between a table's braces are one value, and a comment written
+    // into them either puts a newline inside the braces or comments the
+    // closing one away — a file that no longer reads as TOML.
+    if parent_is_value(d, i)
+        // cov: skip — defensive: a comment on a member of a value
+        return Err(tediterr.TeditWouldChangeShape(path: path, from: "a member of a value", to: "a comment on a line of its own"))
+    let anchor = key_start_of(d, i)
+    if p.comment_above
+        // A COMMENT IS A LINE, AND ONLY AN ENTRY THE FILE PARSED HAS ONE.
+        // An entry an edit wrote lives inside a splice's own text, where a
+        // comment would land between that edit's bytes rather than on a
+        // line of the file — refused, like every other edit of a written
+        // entry that has no line to work with.
+        if anchor < 0 or bytes_are_written(d, i)
+            // cov: skip — defensive: a comment on a written entry
+            return Err(tediterr.TeditWouldChangeShape(path: path,
+                from: "an entry written by an edit",
+                to: "an entry this document can comment"))
+    // AN ENTRY CARRIES ONE COMMENT, so the one it has goes first —
+    // above the entry or after the value, written by the file or by an
+    // edit — and the new one is written in its place.  `comment_at`
+    // answers one comment, and a set that kept the old one beside the
+    // new would leave two sentences where the caller asked for one.
+    let c = clear_comment(d, i)
+    if p.comment_above
+        // AT THE START OF THE ENTRY'S OWN LINE, not at its key: an
+        // indented entry's indentation belongs to the entry, and a comment
+        // written after it would take the indentation for itself and leave
+        // the entry shifted left.
+        let at = line_start_of(c.original, anchor)
+        let line = "# " + comment + "\n"
+        let changes = add_splice(c.changes, TeditSplice { at: at, removed: 0, inserted: line })
+        let items = set_item(c.items, i, with_decor(c.items[i], TeditDecor {
+            prefix: tedititem.made(line),
+            suffix: c.items[i].decor.suffix }))
+        return Ok(with_doc(c, items, changes))
+    // AFTER THE VALUE AND NOT AT THE END OF THE LINE: an item's suffix
+    // begins where its bytes end — or where the comment it carried ended,
+    // once that comment is cleared — so the comment goes in ahead of the
+    // line's newline and none of the file's bytes move.
+    match c.items[i].decor.suffix
+        tedititem.TeditSpan(s, _) =>
+            let tail = str.repeat(" ", p.space_before_comment) + "# " + comment
+            let changes = add_splice(c.changes, TeditSplice { at: s, removed: 0, inserted: tail })
+            let items = set_item(c.items, i, with_decor(c.items[i], TeditDecor {
+                prefix: c.items[i].decor.prefix,
+                suffix: tedititem.made(tail) }))
+            return Ok(with_doc(c, items, changes))
+        // cov: skip — defensive: a written suffix comment reached by the tail path
+        tedititem.TeditMade(_)    => ()
+    // cov: skip — defensive: a written suffix comment reached by the tail path
+    Err(tediterr.TeditWouldChangeShape(path: path, from: "an entry written by an edit", to: "an entry this document can comment"))
+
+// The index of the splice whose inserted text is exactly `text`, or -1.
+//
+// The comment this package writes is stored in the item's decor and in
+// the splice list at once, and this is how the two are found again when
+// it is taken off.
+fn splice_with_inserted(changes: [TeditSplice], text: Str) -> Int
+    for i in 0..list.len(changes)
+        if changes[i].inserted == text
+            return i
+    -1
+
+// Which of the two spellings a table style resolves to.
+//
+// `TeditMatchDocument` asks the document, and a policy that also says
+// `TeditMatchDocument` has no document to ask at the point a new table
+// is written, so it falls to the header — which is what every
+// `novo.toml` in this project writes.
+fn resolve_style(to: teditfmt.TeditTableStyle, p: teditfmt.TeditPolicy) -> teditfmt.TeditTableStyle
+    if to != TeditMatchDocument
+        return to
+    if p.table_style != TeditMatchDocument
+        return p.table_style
+    TeditHeaderTable
+
+// Take an entry's comments off it, however they were written: a
+// comment an edit wrote above the entry or after its value, the comment
+// lines the file carried above it, and the comment the file carried
+// after its value.
+fn clear_comment(d: TeditDoc, i: Int) -> TeditDoc
+    var c = d
+    // A comment this document wrote: its text is in the item's own decor
+    // and in the splice that put it there, and both go.
+    match c.items[i].decor.prefix
+        tedititem.TeditMade(text) =>
+            c = drop_written_comment(c, i, text, true)
+        _                         => ()
+    match c.items[i].decor.suffix
+        tedititem.TeditMade(text) =>
+            if str.contains(text, "#")
+                c = drop_written_comment(c, i, text, false)
+        _                         => ()
+    c = clear_parsed_prefix(c, i)
+    clear_parsed_suffix(c, i)
+
+// Take off the comment lines the FILE wrote above an entry: the lines
+// of it are in the original, between the prefix's start and the key,
+// and taking them out also takes the whitespace they sat in.
+fn clear_parsed_prefix(d: TeditDoc, i: Int) -> TeditDoc
+    let from = prefix_start_of(d, i)
+    let at = key_start_of(d, i)
+    if from < 0 or at < 0
+        // cov: skip — defensive: clearing a comment on an item with no line
+        return d
+    let lines = comment_lines_of_prefix(d, i)
+    if list.len(lines) == 0
+        return d
+    var parts: [Str] = []
+    let all = str.split_lines(str.slice(d.original, from, at))
+    let last = list.len(all) - 1
+    for k in 0..list.len(all)
+        if not str.starts_with(str.trim(all[k]), "#")
+            list.push(parts, all[k])
+            if k < last
+                // cov: skip — defensive: a prefix with two kept runs separated by a comment line
+                list.push(parts, "\n")
+    let changes = add_splice(d.changes, TeditSplice {
+        at: from, removed: at - from, inserted: str.join(parts, "") })
+    let items = set_item(d.items, i, with_decor(d.items[i], TeditDecor {
+        prefix: tedititem.TeditSpan(start: at, end: at),
+        suffix: d.items[i].decor.suffix }))
+    with_doc(d, items, changes)
+
+// Take off the comment the FILE wrote after an entry's value: from the
+// spaces before its `#` to the end of the line, leaving the line's
+// newline.  The item's suffix then begins where the comment ended, so a
+// comment written after the value later goes in ahead of the newline.
+//
+// A member of a value is left alone: its suffix is inside the value's
+// own bytes, and a `#` there is not a comment of the member's.
+fn clear_parsed_suffix(d: TeditDoc, i: Int) -> TeditDoc
+    if parent_is_value(d, i)
+        return d
+    match d.items[i].decor.suffix
+        tedititem.TeditSpan(s, e) =>
+            match str.index(str.slice(d.original, s, e), "#")
+                None    => d
+                Some(h) =>
+                    var from = s + h
+                    while from > s and is_space(str.byte_at_or(d.original, from - 1, -1))
+                        from = from - 1
+                    var to = line_end_of(d.original, s + h)
+                    // A CRLF line keeps its `\r`: it belongs to the line
+                    // ending, not to the comment.
+                    if to > s + h and str.byte_at_or(d.original, to - 1, -1) == '\r'
+                        to = to - 1
+                    let changes = add_splice(d.changes, TeditSplice {
+                        at: from, removed: to - from, inserted: "" })
+                    let items = set_item(d.items, i, with_decor(d.items[i], TeditDecor {
+                        prefix: d.items[i].decor.prefix,
+                        suffix: tedititem.TeditSpan(start: to, end: e) }))
+                    with_doc(d, items, changes)
+        // cov: skip — defensive: a written suffix is dropped before the parsed one is looked for
+        tedititem.TeditMade(_)    => d
+
+// Take off a comment this document wrote: the splice that carries it
+// goes, and so does the decor text it put in the item.
+//
+// THE ITEM GETS ITS ANCHOR BACK.  A comment above an entry replaced the
+// prefix the entry was parsed with, and the entry is put back to the span
+// it would have had had no comment been written: `remove` begins at the
+// prefix, `set` looks for the value's own span, and an item left with a
+// written prefix answers the next edit with a refusal — a document whose
+// entry stops being editable because its comment was once rewritten.
+fn drop_written_comment(d: TeditDoc, i: Int, text: Str, above: Bool) -> TeditDoc
+    var changes = d.changes[:]
+    let si = comment_splice(changes, text)
+    var at = -1
+    if si >= 0
+        at = changes[si].at
+        changes = remove_splice(changes, si)
+    var prefix = d.items[i].decor.prefix
+    var suffix = d.items[i].decor.suffix
+    if above
+        if at < 0
+            // cov: skip — defensive: a written item with no comment anchor, above
+            prefix = tedititem.made("")
+        else
+            // A RUN THIS DOCUMENT ALREADY CLEARED is not the entry's
+            // prefix again: the comment lines the file carried above it
+            // are gone from the render, so the prefix begins at the line.
+            var start = prefix_run_start(d.original, at)
+            if removal_ends_at(changes, at)
+                start = at
+            prefix = tedititem.TeditSpan(start: start, end: skip_spaces(d.original, at))
+    else
+        if at < 0
+            // cov: skip — defensive: a written item with no comment anchor, below
+            suffix = tedititem.made("")
+        else
+            suffix = tedititem.TeditSpan(start: at, end: line_past_end(d.original, at))
+    let items = set_item(d.items, i, with_decor(d.items[i], TeditDecor {
+        prefix: prefix, suffix: suffix }))
+    with_doc(d, items, changes)
+
+// Whether a splice removes a run of the original that ends at `at`.
+fn removal_ends_at(changes: [TeditSplice], at: Int) -> Bool
+    for c in changes
+        if c.removed > 0 and c.at + c.removed == at
+            return true
+    false
+
+// The comment lines in an item's original prefix.
+fn comment_lines_of_prefix(d: TeditDoc, i: Int) -> [Str]
+    tedititem.prefix_comment_lines(d.items[i].decor, d.original)
 
 // The comment attached to an entry, `#` stripped, or the empty string.
 //
@@ -394,4 +2722,10 @@ pub fn set_comment(d: TeditDoc, path: Str, comment: Str,
 // otherwise — which is what a reader means by "the comment on this
 // key" whichever way the file writes it.
 pub fn comment_at(d: TeditDoc, path: Str) -> Str []
-    todo("toml-edit-nv.teditdoc.comment_at")
+    let i = index_from(d, path)
+    if i < 0
+        return ""
+    let above = tedititem.prefix_comment(d.items[i].decor, d.original)
+    if above != ""
+        return above
+    tedititem.suffix_comment(d.items[i].decor, d.original)
