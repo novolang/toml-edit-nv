@@ -5,6 +5,12 @@ All notable changes to toml-edit-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-11-29
+
+### Changed
+
+- `tedititem` and `teditkey` call `ascii.hex_value` in place of their private `hex_value` and `hex_digit`; `teditdoc` calls `ascii.is_digit` in place of its private `is_digit`. No signature or answer changes. The `novo` floor is `>= 0.26.3`.
+
 ## 0.1.0 — 2026-11-03
 
 ### Changed

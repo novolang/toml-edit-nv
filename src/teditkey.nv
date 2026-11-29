@@ -106,22 +106,12 @@ fn hex_escape(path: Str, at: Int, digits: Int) -> Result<(Str, Int), TeditKeyErr
     var i = at + 2
     for _ in 0..digits
         let b = str.byte_at_or(path, i, -1)
-        let d = hex_digit(b)
+        let d = ascii.hex_value(b)
         if d < 0
             return Err(TeditBadKeyEscape(at: at, seq: str.slice(path, at, at + 2)))
         value = value * 16 + d
         i = i + 1
     Ok((str.from_char(value), i))
-
-// The value of one hex digit, or -1.
-fn hex_digit(b: Int) -> Int
-    if b >= '0' and b <= '9'
-        return b - '0'
-    if b >= 'a' and b <= 'f'
-        return b - 'a' + 10
-    if b >= 'A' and b <= 'F'
-        return b - 'A' + 10
-    -1
 
 // A name escaped for the inside of a basic key's quotes.
 fn escape_basic(name: Str) -> Str

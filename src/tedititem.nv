@@ -382,22 +382,12 @@ fn hex_scalar(body: Str, at: Int, digits: Int) -> ?(Str, Int)
     var value = 0
     var i = at + 2
     for _ in 0..digits
-        let d = hex_value(str.byte_at_or(body, i, -1))
+        let d = ascii.hex_value(str.byte_at_or(body, i, -1))
         if d < 0
             return None
         value = value * 16 + d
         i = i + 1
     Some((str.from_char(value), i))
-
-// The value of one hex digit, or -1.
-fn hex_value(b: Int) -> Int
-    if b >= '0' and b <= '9'
-        return b - '0'
-    if b >= 'a' and b <= 'f'
-        return b - 'a' + 10
-    if b >= 'A' and b <= 'F'
-        return b - 'A' + 10
-    -1
 
 // Whether a text is spelled as one of TOML's four date-time kinds.
 //

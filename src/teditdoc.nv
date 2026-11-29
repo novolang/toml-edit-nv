@@ -80,10 +80,6 @@ struct ParseSt
 fn is_space(b: Int) -> Bool
     b == ' ' or b == '\t' or b == '\r'
 
-// Whether a byte is a decimal digit.
-fn is_digit(b: Int) -> Bool
-    b >= '0' and b <= '9'
-
 // The offset of the newline that ends the line containing `at`, or the
 // end of the text.
 fn line_end_of(text: Str, at: Int) -> Int
@@ -266,7 +262,7 @@ fn find_eq(text: Str, from: Int, to: Int) -> Int
 // Whether a text carries a date or time separator rather than a sign.
 fn has_date_dash(text: Str) -> Bool
     for i in 1..str.len(text)
-        if str.byte_at_or(text, i, -1) == '-' and is_digit(str.byte_at_or(text, i - 1, -1))
+        if str.byte_at_or(text, i, -1) == '-' and ascii.is_digit(str.byte_at_or(text, i - 1, -1))
             return true
     false
 
