@@ -316,13 +316,7 @@ pub fn bare_ok(name: Str) -> Bool []
 
 // Whether a byte may appear in a bare key.
 pub fn bare_byte_ok(byte: Int) -> Bool []
-    if byte >= 'a' and byte <= 'z'
-        return true
-    if byte >= 'A' and byte <= 'Z'
-        return true
-    if byte >= '0' and byte <= '9'
-        return true
-    byte == '_' or byte == '-'
+    ascii.is_alnum(byte) or byte == '_' or byte == '-'
 
 // ── Paths ────────────────────────────────────────────────────────────
 

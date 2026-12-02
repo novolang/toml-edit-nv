@@ -122,8 +122,8 @@ fn digits_of(text: Str, at: Int, base: Int, acc: Int) -> ?Int
             last_was_digit = false
             i = i + 1
         else
-            let d = digit_value(b, base)
-            if d < 0
+            let d = ascii.hex_value(b)
+            if d < 0 or d >= base
                 return None
             value = value * base + d
             last_was_digit = true
@@ -132,21 +132,6 @@ fn digits_of(text: Str, at: Int, base: Int, acc: Int) -> ?Int
         // cov: skip — unreachable: the caller checks the text is non-empty, and a trailing underscore leaves earlier
         return None
     Some(value)
-
-// The value of one digit in `base`, or -1.
-fn digit_value(b: Int, base: Int) -> Int
-    var d = -1
-    match b
-        48..=57  =>
-            d = b - '0'
-        97..=122 =>
-            d = b - 'a' + 10
-        65..=90  =>
-            d = b - 'A' + 10
-        _        => ()
-    if d >= base
-        return -1
-    d
 
 // The integer a TOML integer literal stands for, or `None`.
 //
@@ -228,7 +213,7 @@ fn without_underscores(text: Str) -> Str
             run = i + 1
             last_was_digit = false
         else
-            last_was_digit = b >= '0' and b <= '9'
+            last_was_digit = ascii.is_digit(b)
     list.push(parts, str.slice(text, run, str.len(text)))
     str.join(parts, "")
 
@@ -237,8 +222,7 @@ fn digit_byte_at(text: Str, at: Int) -> Bool
     if at >= str.len(text)
         // cov: skip — defensive: the byte after an underscore at the very end of a float's text
         return false
-    let b = str.byte_at_or(text, at, -1)
-    b >= '0' and b <= '9'
+    ascii.is_digit(str.byte_at_or(text, at, -1))
 
 // The integer `n` written in one of TOML's four bases.
 fn int_in_base(n: Int, base: Int) -> Str

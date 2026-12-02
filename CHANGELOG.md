@@ -5,6 +5,13 @@ All notable changes to toml-edit-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.2 — 2026-12-02
+
+### Changed
+
+- `tedititem.digits_of` reads a digit with `ascii.hex_value` and refuses a value that is not below the base, in place of a private `digit_value`; the four bases TOML has are at most 16, so every literal reads as before.  The decimal tests of `tedititem` and the bare-key class `teditkey.bare_byte_ok` are `ascii.is_digit` and `ascii.is_alnum` with the two punctuation bytes.  27 lines removed, 5 added.  No signature or answer changed.  `teditdoc.is_space` stays: it holds space, tab and carriage return, and `ascii.is_space` also holds line feed, vertical tab and form feed.
+- The `novo` floor is `>= 0.26.10`.
+
 ## 0.1.1 — 2026-11-29
 
 ### Changed
